@@ -11,11 +11,11 @@ api(){ local j; j=$(cf curl "$1" 2>/dev/null)
 apps=""; next="/v3/apps?per_page=200"
 while [ -n "$next" ] && [ "$next" != "null" ]; do
   page=$(api "$next") || exit 1
-  apps="$apps$(printf '%s' "$page" | jq -r '.resources[] | select(.name|startswith("sim-")) | .guid + " " + .name')"$'\n'
+  apps="$apps$(printf '%s' "$page" | jq -r --arg re "${SIM_APP_RE:-^sim-}" '.resources[] | select(.name|test($re)) | .guid + " " + .name')"$'\n'   # SIM_APP_RE: the scaled population is scla-/sclb-app-NNN
   next=$(printf '%s' "$page" | jq -r '.pagination.next.href // "null"'); [ "$next" != "null" ] && next="/v3/${next#*/v3/}"
 done
 apps=$(printf '%s' "$apps" | grep . || true)
-[ -n "$apps" ] || { echo "!! no sim-* apps found" >&2; exit 1; }
+[ -n "$apps" ] || { echo "!! no apps matching ${SIM_APP_RE:-^sim-} found (set SIM_APP_RE, e.g. '^scl[ab]-app-' for the scaled population)" >&2; exit 1; }
 : > "$HERE/apps.txt.tmp"
 while read -r guid name; do
   r=$(api "/v3/apps/$guid/routes") || exit 1

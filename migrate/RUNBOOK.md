@@ -1,5 +1,7 @@
 # Operator runbook — scan → plan → provision → provision-check → preflight → apply
 
+
+New to the migration? Start with [`TRAINING.md`](TRAINING.md) (each step and why, no options); this file is the full reference. Presenter notes for the SBX demo: `DEMO-SBX.md`.
 The instructions for one foundation, from the discovery scan to the cutover. Every command is
 run on the bastion of that foundation, in `~/ocfp/migration-sim`, with `<env>` the genesis
 environment name (SBX: `sbx-us`, run dir `runs/sbx`). The values that differ per foundation
