@@ -15,15 +15,6 @@ wave) and **`runs/<env>/ledger.jsonl`** is the record (what happened). Every com
 ledger before it does anything, so **every command can be re-run** — a re-run continues, it
 does not repeat.
 
-## The order of work
-
-| when | step | section |
-|---|---|---|
-| the days before | discovery scan and merge, twice a day; `plan` from the freshest report, review, `name-check --fix`; `provision --max-inflight`, `provision-check` | 2, 3, 4, 5 |
-| every idle day, and the morning of the window | `provision-check` again (the Valkeys are still real) | 5 |
-| the window | `preflight`, `dry-run`, `apply` per lane; `status` in another terminal | 6, 7, 8 |
-| after | `name-sync` to 0, hand checks, numbers; `confirm` / `retire` weeks later | 9 |
-
 ---
 
 ## 1. Before anything: access and the two config files
