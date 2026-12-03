@@ -10,7 +10,9 @@ SUB="${1:-}"; shift || true
 RUN="."; WAVE=""
 WSIZE=""; MAXAPPS=""; SILENTMAX=""; ORDER=""; FREE_IPS=""; SVCRE=""; ARG=""; WAVES=""; SVCF=""; YES=""; FORCE=""; NO_ROLLING=""; FIX=""; ISOLATE=""; MAXINFLIGHT=""
 APPF=""; REASON=""; BY=""; GRACE="336h"; NO_CENSUS=""; SPACES_FILE=""; DONE_RUN=""
-while [ "${1:-}" ]; do case "$1" in --spaces) SPACES_FILE="$2"; shift 2;; --done) DONE_RUN="$2"; shift 2;; --run) RUN="$2"; shift 2;; --wave) WAVE="$2"; shift 2;; --waves) WAVES="$2"; shift 2;; --service) SVCF="$2"; shift 2;; --yes) YES=1; shift;; --force) FORCE=1; shift;; --fix) FIX=1; shift;; --no-rolling) NO_ROLLING=1; shift;; --no-bosh) NO_BOSH=1; shift;; --app) APPF="$2"; shift 2;; --reason) REASON="$2"; shift 2;; --by) BY="$2"; shift 2;; --grace) GRACE="$2"; shift 2;; --no-census) NO_CENSUS=1; shift;; --wave-size) WSIZE="$2"; shift 2;; --max-apps) MAXAPPS="$2"; shift 2;; --silent-max-apps) SILENTMAX="$2"; shift 2;; --order) ORDER="$2"; shift 2;; --isolate) ISOLATE="$2"; shift 2;; --isolate=*) ISOLATE="${1#*=}"; shift;; --max-inflight) MAXINFLIGHT="$2"; shift 2;; --max-inflight=*) MAXINFLIGHT="${1#*=}"; shift;; --free-ips) FREE_IPS="$2"; shift 2;; --services) SVCRE="$2"; shift 2;; -*) shift;; *) ARG="$1"; shift;; esac; done
+while [ "${1:-}" ]; do case "$1" in --spaces) SPACES_FILE="$2"; shift 2;; --done) DONE_RUN="$2"; shift 2;; --run) RUN="$2"; shift 2;; --wave) WAVE="$2"; shift 2;; --waves) WAVES="$2"; shift 2;; --service) SVCF="$2"; shift 2;; --yes) YES=1; shift;; --force) FORCE=1; shift;; --fix) FIX=1; shift;; --no-rolling) NO_ROLLING=1; shift;; --no-bosh) NO_BOSH=1; shift;; --app) APPF="$2"; shift 2;; --reason) REASON="$2"; shift 2;; --by) BY="$2"; shift 2;; --grace) GRACE="$2"; shift 2;; --no-census) NO_CENSUS=1; shift;; --wave-size) WSIZE="$2"; shift 2;; --max-apps) MAXAPPS="$2"; shift 2;; --silent-max-apps) SILENTMAX="$2"; shift 2;; --order) ORDER="$2"; shift 2;; --isolate) ISOLATE="$2"; shift 2;; --isolate=*) ISOLATE="${1#*=}"; shift;; --max-inflight) MAXINFLIGHT="$2"; shift 2;; --max-inflight=*) MAXINFLIGHT="${1#*=}"; shift;; --free-ips) FREE_IPS="$2"; shift 2;; --services) SVCRE="$2"; shift 2;;
+  -*) echo "!! unknown option '$1' -- this build does not know it (a stale copy? see VERSION / git log); nothing done"; exit 1;;   # 2026-12-03: an old copy silently dropped --spaces and read the spaces file as the report
+  *) [ -z "$ARG" ] || { echo "!! unexpected argument '$1' (already have '$ARG'); nothing done"; exit 1; }; ARG="$1"; shift;; esac; done
 PLAN="$RUN/waves.tsv"; LEDGER="$RUN/ledger.jsonl"
 [ -z "$SPACES_FILE$DONE_RUN" ] || [ "$SUB" = plan ] || { echo "!! --spaces / --done are plan options (got: $SUB)"; exit 1; }
 # one form for a wave number everywhere (review 2026-12-02: "00", "+0" and "0.0" passed a string guard and reached awk/jq as 0)
@@ -753,6 +755,7 @@ cmd_summary(){
       if (r>=4) print w, $3, $8, state >> (sdir "/migrated.tsv")
       print w, $3, $8, state, note[k] > (sdir "/wave-" w ".tsv") }
     END {
+      for (i=2;i<=nw;i++){ v=worder[i]; j=i-1; while (j>0 && worder[j]+0 > v+0) { worder[j+1]=worder[j]; j-- } worder[j+1]=v }   # by wave number (0 first), not by first appearance in the plan
       print "generated " now "  (ledger lines skipped as unparsable: " bad ")" > (sdir "/summary.tsv")
       print "wave\tservices\tcreated\tcreate_fail\tstandby\tretired\tconnections\tmigrated\tverified\tfailed\trolled_back\tin_progress\tpending\tteam" > (sdir "/summary.tsv")
       printf "%-5s %8s %8s %7s %7s %7s | %11s %14s %14s %7s %11s %8s %7s %5s\n", "wave","services","created","c-fail","standby","retired","connections","migrated","verified","failed","rolled-back","in-prog","pending","team"

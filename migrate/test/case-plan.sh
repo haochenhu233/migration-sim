@@ -51,6 +51,12 @@ echo "== P5: unknown class -> usage error, nothing written"
 plan p5 --isolate hazard,foo
 check "P5 exit 1, names the class, no files" "[ $(cat $W/p5/rc) = 1 ] && grep -q \"unknown class 'foo'\" $W/p5/plan.log && [ ! -e $W/p5/waves.tsv ] && [ ! -e $W/p5/plan-summary.md ]"
 
+echo "== P5b: an option this build does not know is refused (a stale copy must fail loudly, not plan from the wrong file)"
+plan p5b --spacex "$F"
+check "P5b exit 1, names the option, no files" "[ $(cat $W/p5b/rc) = 1 ] && grep -q \"unknown option '--spacex'\" $W/p5b/plan.log && [ ! -e $W/p5b/waves.tsv ]"
+plan p5c extra-arg
+check "P5c a second positional argument is refused" "[ $(cat $W/p5c/rc) = 1 ] && grep -q 'unexpected argument' $W/p5c/plan.log && [ ! -e $W/p5c/waves.tsv ]"
+
 echo "== P6: --order hard with --isolate: isolated still last, one class per wave"
 plan p6 --isolate hazard,no-binding,windows --order hard
 check "P6 last three waves are windows, no-binding, hazard; normal components before them" "[ $(nwaves $W/p6) = 5 ] && [ \"$(svcs_in $W/p6 3)\" = sim-redis-queue ] && [ \"$(svcs_in $W/p6 4)\" = sim-redis-cache ] && [ \"$(svcs_in $W/p6 5)\" = sim-redis-store ] && [ $(wave_of $W/p6 serviceshealthcheck-redis) -le 2 ]"

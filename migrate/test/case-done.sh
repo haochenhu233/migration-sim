@@ -65,6 +65,9 @@ check "D7 no zzz/cache-0 standby row and no Valkey-deployment row in waves.tsv; 
 bash "$M" status --run "$NEW" > "$NEW/status.log" 2>&1
 check "D8 status: wave 0 row 3 services / 3 connections all verified, 1 retired; TOTAL 13 services, 3 verified" \
   "grep -qE '^0 +3 +3 +0 +0 +1 \| +3 +3 100% +3 100% ' $NEW/status.log && grep -qE '^TOTAL +13 +12 +0 +0 +1 \| +13 +3 ' $NEW/status.log"
+order=$(awk 'NR>1 && $1 ~ /^[0-9]+$/ {print $1}' "$NEW/status.log" | paste -sd, -); sorder=$(awk -F'\t' 'NR>1 {print $1}' "$NEW/status/summary.tsv" | grep -E '^[0-9]+$' | paste -sd, -)
+sorted=$(printf '%s' "$order" | tr ',' '\n' | sort -n | paste -sd, -); lastw=$(awk -F'\t' 'NR>1 {print $1}' "$NEW/waves.tsv" | tail -1)
+check "D8b status rows are in wave order ($order), wave 0 first, on screen and in status/summary.tsv, although the plan lists wave 0 last" "[ '$order' = '$sorted' ] && [ '$sorder' = '$sorted' ] && [ '${order%%,*}' = 0 ] && [ '$lastw' = 0 ]"
 bash "$M" status --wave 0 --run "$NEW" > "$NEW/status0.log" 2>&1; rc=$?
 check "D9 status --wave 0 works and names the three" "[ $rc = 0 ] && grep -q cache-0 $NEW/status0.log && grep -q cache-24 $NEW/status0.log"
 bash "$M" status --wave "$W16" --run "$NEW" > "$NEW/status16.log" 2>&1
