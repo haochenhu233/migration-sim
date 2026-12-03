@@ -8,6 +8,7 @@
 | apps | 11 |
 | orgs (≈teams) | 2 |
 | rows skipped (external / no guid) | 0 |
+| rows on a Valkey deployment (already migrated; never planned) | 0 |
 | ghost services excluded (no deployment) | 1 (1 rows) |
 | connections WITHOUT a binding (static-ref / unknown -> team action, tool skips) | 2 |
 | multi-bound apps (2+ services → 1 restart per wave) | 0 |

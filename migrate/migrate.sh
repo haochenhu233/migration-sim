@@ -9,9 +9,15 @@ set -uo pipefail
 SUB="${1:-}"; shift || true
 RUN="."; WAVE=""
 WSIZE=""; MAXAPPS=""; SILENTMAX=""; ORDER=""; FREE_IPS=""; SVCRE=""; ARG=""; WAVES=""; SVCF=""; YES=""; FORCE=""; NO_ROLLING=""; FIX=""; ISOLATE=""; MAXINFLIGHT=""
-APPF=""; REASON=""; BY=""; GRACE="336h"; NO_CENSUS=""
-while [ "${1:-}" ]; do case "$1" in --run) RUN="$2"; shift 2;; --wave) WAVE="$2"; shift 2;; --waves) WAVES="$2"; shift 2;; --service) SVCF="$2"; shift 2;; --yes) YES=1; shift;; --force) FORCE=1; shift;; --fix) FIX=1; shift;; --no-rolling) NO_ROLLING=1; shift;; --no-bosh) NO_BOSH=1; shift;; --app) APPF="$2"; shift 2;; --reason) REASON="$2"; shift 2;; --by) BY="$2"; shift 2;; --grace) GRACE="$2"; shift 2;; --no-census) NO_CENSUS=1; shift;; --wave-size) WSIZE="$2"; shift 2;; --max-apps) MAXAPPS="$2"; shift 2;; --silent-max-apps) SILENTMAX="$2"; shift 2;; --order) ORDER="$2"; shift 2;; --isolate) ISOLATE="$2"; shift 2;; --isolate=*) ISOLATE="${1#*=}"; shift;; --max-inflight) MAXINFLIGHT="$2"; shift 2;; --max-inflight=*) MAXINFLIGHT="${1#*=}"; shift;; --free-ips) FREE_IPS="$2"; shift 2;; --services) SVCRE="$2"; shift 2;; -*) shift;; *) ARG="$1"; shift;; esac; done
+APPF=""; REASON=""; BY=""; GRACE="336h"; NO_CENSUS=""; SPACES_FILE=""; DONE_RUN=""
+while [ "${1:-}" ]; do case "$1" in --spaces) SPACES_FILE="$2"; shift 2;; --done) DONE_RUN="$2"; shift 2;; --run) RUN="$2"; shift 2;; --wave) WAVE="$2"; shift 2;; --waves) WAVES="$2"; shift 2;; --service) SVCF="$2"; shift 2;; --yes) YES=1; shift;; --force) FORCE=1; shift;; --fix) FIX=1; shift;; --no-rolling) NO_ROLLING=1; shift;; --no-bosh) NO_BOSH=1; shift;; --app) APPF="$2"; shift 2;; --reason) REASON="$2"; shift 2;; --by) BY="$2"; shift 2;; --grace) GRACE="$2"; shift 2;; --no-census) NO_CENSUS=1; shift;; --wave-size) WSIZE="$2"; shift 2;; --max-apps) MAXAPPS="$2"; shift 2;; --silent-max-apps) SILENTMAX="$2"; shift 2;; --order) ORDER="$2"; shift 2;; --isolate) ISOLATE="$2"; shift 2;; --isolate=*) ISOLATE="${1#*=}"; shift;; --max-inflight) MAXINFLIGHT="$2"; shift 2;; --max-inflight=*) MAXINFLIGHT="${1#*=}"; shift;; --free-ips) FREE_IPS="$2"; shift 2;; --services) SVCRE="$2"; shift 2;; -*) shift;; *) ARG="$1"; shift;; esac; done
 PLAN="$RUN/waves.tsv"; LEDGER="$RUN/ledger.jsonl"
+[ -z "$SPACES_FILE$DONE_RUN" ] || [ "$SUB" = plan ] || { echo "!! --spaces / --done are plan options (got: $SUB)"; exit 1; }
+# one form for a wave number everywhere (review 2026-12-02: "00", "+0" and "0.0" passed a string guard and reached awk/jq as 0)
+[ -z "$WAVE" ] || [[ "$WAVE" =~ ^(0|[1-9][0-9]*)$ ]] || { echo "!! --wave: a whole number (no sign, no leading zero), got '$WAVE'"; exit 1; }
+[ -z "$WAVES" ] || [[ "$WAVES" =~ ^(0|[1-9][0-9]*)(-(0|[1-9][0-9]*))?$ ]] || { echo "!! --waves: A-B with whole numbers, got '$WAVES'"; exit 1; }
+# wave 0 = the previous phase's record, imported by plan --done: read, confirm, retire, roll back -- never run again
+wave0_guard(){ case " $1 " in *" 0 "*) echo "!! wave 0 holds the previous phase's record (plan --done): nothing to $SUB there -- status --wave 0, confirm, retire and rollback work on it"; exit 1;; esac; }
 
 
 # ---- plan: merged/aggregated report -> waves.tsv (detailed, stays in env) + plan-summary.md (aggregates only)
@@ -36,8 +42,12 @@ PLAN="$RUN/waves.tsv"; LEDGER="$RUN/ledger.jsonl"
 # Waves = connected components of the app<->service binding graph (an app and every service it
 # is bound to travel together => one restart per app), packed largest-first, max N services per
 # wave (a component larger than N gets its own wave). Services keyed by GUID (DESIGN 1a).
+# shared by both awk passes of plan: the --spaces list (one token per line: 'space' or 'org/space') and the scope test
+AWK_SCOPE='function load_scope(f,  line){ nsp=0; if (f=="") return; while ((getline line < f) > 0) { if (line=="") continue; nsp++; if (index(line,"/")) sp_os[line]=1; else sp_s[line]=1 } close(f) }
+    function inscope(o,s){ if ((o "/" s) in sp_os) { spused[o "/" s]=1; return 1 } if (s in sp_s) { spused[s]=1; return 1 } return 0 }
+'
 cmd_plan(){
-  local rep="$1"; [ -s "$rep" ] || { echo "usage: migrate.sh plan <report.csv> [--run dir] [--wave-size N] [--isolate hazard,no-binding,windows]"; exit 1; }
+  local rep="$1"; [ -s "$rep" ] || { echo "usage: migrate.sh plan <report.csv> [--run dir] [--services ERE] [--spaces FILE] [--done OLD-RUN-DIR] [--wave-size N] [--max-apps N] [--isolate hazard,no-binding,windows]"; exit 1; }
   # --isolate: one normalised list (no blanks, no duplicates, no empty tokens) is what the shell validates AND what awk splits
   #   (review 2026-10-23: "hazard, windows" passed validation and awk looked up " windows" -> silently not isolated)
   if [ -n "$ISOLATE" ]; then
@@ -50,25 +60,88 @@ cmd_plan(){
     ISOLATE="$norm"
   fi
   mkdir -p "$RUN"
-  awk -F',' -v OFS='\t' -v wsize="${WSIZE:-10}" -v maxapps="${MAXAPPS:-40}" -v silentmax="${SILENTMAX:-120}" -v order="${ORDER:-easy}" -v svcre="$SVCRE" -v isolate="$ISOLATE" -v run="$RUN" -v now="$(date -u +%FT%TZ)" '
+  # --spaces FILE (2026-12-02): the spaces this phase may touch. Comma- or newline-separated, # comments, a token is
+  #   'space' (that space in any org) or 'org/space'. Normalised ONCE here into $RUN/.spaces.lst; both awk passes below read
+  #   that file (one value, one parser). A component is in scope when EVERY service and app of it sits in a listed space;
+  #   a component with members on both sides is HELD BACK (never split, never silently included), one entirely outside is
+  #   out of scope. Both go to held-back.tsv (names) and to the summary as counts.
+  local spl=""
+  if [ -n "$SPACES_FILE" ]; then
+    [ -s "$SPACES_FILE" ] || { echo "!! --spaces: $SPACES_FILE missing or empty -- nothing written"; exit 1; }
+    spl="$RUN/.spaces.lst"
+    tr -d '\r' < "$SPACES_FILE" | sed 's/#.*//' | tr ',' '\n' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | grep . | LC_ALL=C sort -u > "$spl"
+    [ -s "$spl" ] || { echo "!! --spaces: $SPACES_FILE has no space names (comma- or newline-separated; 'space' or 'org/space'; # comments) -- nothing written"; rm -f "$spl"; exit 1; }
+    if grep -q '/.*/' "$spl"; then echo "!! --spaces: a token has two slashes -- 'space' or 'org/space' only: $(grep '/.*/' "$spl" | head -3 | paste -sd' ' -) -- nothing written"; rm -f "$spl"; exit 1; fi
+  fi
+  # --done OLD (2026-12-02): the previous phase's run directory. Every service its ledger touched is classified here:
+  #   done = renamed both ways (not undone) and every bound pair's last event is verify ok (confirmed / retired included);
+  #   open = anything else it touched (rolled back, staged only, half done). done services leave the report (their standby
+  #   has no consumers; one that still has is listed), open ones are planned again under their base name. After the plan,
+  #   done services are appended as WAVE 0 and their ledger lines imported with wave 0; open services that made it into the
+  #   new plan get their old lines under the new wave number (so status shows the rollback and apply redoes what follows it).
+  local donel=""
+  if [ -n "$DONE_RUN" ]; then
+    [ -s "$DONE_RUN/waves.tsv" ] && [ -s "$DONE_RUN/ledger.jsonl" ] || { echo "!! --done: $DONE_RUN needs waves.tsv and ledger.jsonl (the previous phase's run directory) -- nothing written"; exit 1; }
+    [ "$(cd "$DONE_RUN" && pwd -P)" != "$(cd "$RUN" && pwd -P)" ] || { echo "!! --done: the previous run directory must differ from --run $RUN -- plan into a new one (runs/<env>-2) -- nothing written"; exit 1; }
+    [ ! -s "$LEDGER" ] || { echo "!! --done: $LEDGER exists -- the previous phase is imported once, into an empty ledger; move it aside or use another --run -- nothing written"; exit 1; }
+    donel="$RUN/.done.tsv"
+    jq -R -c 'fromjson? // empty' "$DONE_RUN/ledger.jsonl" | jq -rs --slurpfile pairs <(awk -F'\t' 'NR>1 && $12 !~ /no-binding:/ {print $4 "\t" $9 "\t" $1}' "$DONE_RUN/waves.tsv" | jq -R 'split("\t") | {s:.[0], a:.[1], w:(.[2]|tonumber)}' | jq -s .) '
+      $pairs[0] as $P
+      | map(select((.service|type)=="string" and .service != "" and .step != "name-sync" and .step != "name-check")) | group_by(.service) | map(
+          .[0].service as $s
+          | (map(select(.app=="" and .step=="rename-standby" and (.outcome=="ok" or .outcome=="undone"))) | last) as $rs
+          | (map(select(.app=="" and .step=="rename-valkey"  and (.outcome=="ok" or .outcome=="undone"))) | last) as $rv
+          | (map(select(.app=="" and .step=="create-valkey")) | last) as $cv
+          # the valkey carries the production name when it was renamed from staged (rename-valkey ok) OR created on the day
+          #   under that name (create-valkey ok whose note lacks "(staged") and never renamed back -- same rule as write_inventory
+          | (($rv != null and $rv.outcome=="ok") or ($cv != null and $cv.outcome=="ok" and ($cv.note|test("\\(staged")|not) and ($rv == null or $rv.outcome!="undone"))) as $named
+          | ([$P[] | select(.s==$s)]) as $pp
+          | (map(select(.outcome!="undone"))) as $ev
+          | ($pp | map(.a) | unique | map(. as $a | ($ev | map(select(.app==$a)) | last) as $l | ($l != null and $l.step=="verify" and $l.outcome=="ok")) | all) as $allv
+          | (($pp|length) > 0 and $rs != null and $rs.outcome=="ok" and $named and $allv) as $done
+          | [$s, (if $done then "done" else "open" end), (($pp[0].w // 0)|tostring)] | @tsv)
+      | .[]' > "$donel" || { echo "!! --done: could not read $DONE_RUN/ledger.jsonl -- nothing written"; rm -f "$donel"; exit 1; }
+    [ -s "$donel" ] || { echo "!! --done: $DONE_RUN/ledger.jsonl touched no service -- nothing to import, nothing written"; rm -f "$donel"; exit 1; }
+  elif [ -s "$LEDGER" ]; then
+    if [ -n "$(jq -R -c 'fromjson? // empty | select(.src != null)' "$LEDGER" | head -1)" ]; then
+      echo "!! $LEDGER holds an imported record (plan --done) -- a plain plan would drop its wave 0 and renumber its waves; move the ledger aside or plan into another --run -- nothing written"; exit 1; fi
+    echo "!! note: $LEDGER exists -- its wave numbers belong to the previous plan and status --wave N would mix them; move it aside (RUNBOOK §3b) or plan --done <that run dir> into a new --run"
+  fi
+  local heldf="$RUN/held-back.tsv" chkf="$RUN/phase1-check.tsv"; rm -f "$heldf" "$chkf" "$RUN/.open-reason.tsv"
+  awk -F',' -v OFS='\t' -v wsize="${WSIZE:-10}" -v maxapps="${MAXAPPS:-40}" -v silentmax="${SILENTMAX:-120}" -v order="${ORDER:-easy}" -v svcre="$SVCRE" -v isolate="$ISOLATE" -v run="$RUN" -v now="$(date -u +%FT%TZ)" \
+      -v spl="$spl" -v donel="$donel" -v heldf="$heldf" -v chkf="$chkf" "$AWK_SCOPE"'
     function find(x){ while (par[x]!=x) { par[x]=par[par[x]]; x=par[x] } return x }
     function union(a,b,  ra,rb){ ra=find(a); rb=find(b); if (ra!=rb) par[rb]=ra }
     function plan_of(dep,  p){ p=dep; sub(/^(redis|valkey)-/,"",p); sub(/-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/,"",p); return p }
     # --isolate classes, ranked by how blocked their wave is (a component with several takes the highest)
     BEGIN { rank["windows"]=1; rank["no-binding"]=2; rank["hazard"]=3; cname[0]="-"; cname[1]="windows"; cname[2]="no-binding"; cname[3]="hazard"
-            niso=split(isolate, it, ","); for (i=1;i<=niso;i++) if (it[i]!="") iso[it[i]]=1 }
+            niso=split(isolate, it, ","); for (i=1;i<=niso;i++) if (it[i]!="") iso[it[i]]=1
+            load_scope(spl)
+            if (donel!="") { while ((getline line < donel) > 0) { n=split(line, dd, "\t"); if (n>=2) dcat[dd[1]]=dd[2] } close(donel)
+              print "kind","service","service_guid","app","app_guid","app_org","app_space","method","live" > chkf } }
     NR==1 { for (i=1;i<=NF;i++) col[$i]=i; LIVE=("ever_live" in col)?col["ever_live"]:col["live_connection"]; next }
     {
       gsub(/\r$/,"")
-      ag=$col["app_guid"]; sg=$col["service_instance_guid"]
+      ag=$col["app_guid"]; sg=$col["service_instance_guid"]; name=$col["redis_service_name"]
+      # --done: a done service is out of the report (its standby should have no consumer -- one that has is listed); a
+      #   standby-named service the record does not know is listed and dropped; an open one is planned again under its base name
+      if (donel!="" && sg!="" && (sg in dcat) && dcat[sg]=="done") { ndonerows++
+        if (ag!="" || $col["app_name"] ~ /^EXTERNAL/) { nstill++; print "standby-still-used", name, sg, $col["app_name"], ag, $col["org"], $col["space"], $col["method"], $LIVE > chkf }
+        next }
+      if (donel!="" && name ~ /-redis-standby$/ && !(sg in dcat)) { nunkstd++; print "standby-not-in-record", name, sg, $col["app_name"], ag, $col["org"], $col["space"], $col["method"], $LIVE > chkf; next }
+      if (donel=="" && name ~ /-redis-standby$/) nstdnodone++
+      if (sg!="") sgseen[sg]=1
+      if ($col["redis_deployment"] ~ /^valkey-/) { vkrows++; next }   # a Valkey consumer (RCD_INCLUDE_VALKEY scan): never a Redis to migrate
       if (ag=="" || sg=="" || sg=="?" || $col["app_name"] ~ /^EXTERNAL/) { skipped++; next }
       if ($col["deployment_exists"]=="no") { ghosts[sg]=1; ghostrows++; next }
-      if (svcre!="" && $col["redis_service_name"] !~ svcre) { excluded[sg]=1; exrows++; next }
+      if (donel!="" && (sg in dcat)) sub(/-redis-standby$/, "", name)
+      if (svcre!="" && name !~ svcre) { excluded[sg]=1; exrows++; next }
       k=ag SUBSEP sg; if (k in seen) next; seen[k]=1; rows++
+      if (donel!="" && (sg in dcat)) popen[sg]=1
       if ($col["method"]!="cf-bind") { nob[k]=$col["method"]; nnob++ }
       app[ag]=$col["app_name"]; aorg[ag]=$col["org"]; asp[ag]=$col["space"]
       if (aplat[ag]!="windows") aplat[ag]=$col["platform"]   # sticky: one row saying windows makes the app windows (the merge fills platform per pair; review 2026-10-23)
-      svc[sg]=$col["redis_service_name"]; sorg[sg]=$col["redis_service_org"]; ssp[sg]=$col["redis_service_space"]
+      svc[sg]=name; sorg[sg]=$col["redis_service_org"]; ssp[sg]=$col["redis_service_space"]
       splan[sg]=plan_of($col["redis_deployment"]); sdep[sg]=$col["redis_deployment"]
       edge[rows]=k
       if ($col["method"]=="cf-bind" && $col["static_ref"]!="") { hz[k]=1; nhz++; hzapp[ag]=1 }
@@ -84,6 +157,18 @@ cmd_plan(){
       nc=0; for (r in csvc) { cl[++nc]=r }
       # live apps per component (0 = silent: every connection idle)
       for (i=1;i<=rows;i++){ k=edge[i]; split(k,kk,SUBSEP); if (k in live) clive[find("s"kk[2])]++ }
+      # --spaces: a component is in scope when EVERY service and app of it sits in a listed space; otherwise it is held --
+      #   "shared" (members on both sides: the warning) or "outside" (every member elsewhere). Held members (hs/ha/hk) are
+      #   skipped by the packing, the files and every count below; they are written to held-back.tsv instead.
+      nheld=0; hrows=0
+      if (spl!="") for (i=1;i<=nc;i++) { r=cl[i]; nin=0; nout=0
+        n=split(cmembers_s[r], ms, " "); for (j=1;j<=n;j++) if (inscope(sorg[ms[j]], ssp[ms[j]])) nin++; else nout++
+        n=split(cmembers_a[r], ma, " "); for (j=1;j<=n;j++) if (inscope(aorg[ma[j]], asp[ma[j]])) nin++; else nout++
+        if (nout==0) continue
+        held[r]=(nin>0)?"shared":"outside"; nheld++; hcomp[held[r]]++; hsvc[held[r]]+=csvc[r]; happ[held[r]]+=capp[r]
+        n=split(cmembers_s[r], ms, " "); for (j=1;j<=n;j++) hs[ms[j]]=1
+        n=split(cmembers_a[r], ma, " "); for (j=1;j<=n;j++) ha[ma[j]]=1 }
+      for (i=1;i<=rows;i++){ k=edge[i]; split(k,kk,SUBSEP); if (kk[2] in hs) { hk[k]=1; hrows++; if (k in nob) nnob--; if (k in hz) nhz--; if (k in idle) nidle-- } }
       # --isolate: the class of a connection is decided by the SAME facts as its flags in waves.tsv below (hz[k], nob[k],
       #   aplat[app] -- the platform of the app, not of the row: review 2026-10-23); a component takes the highest class
       #   of any of its connections (0 = normal; a component is never split)
@@ -101,7 +186,7 @@ cmd_plan(){
       # silent components (no live consumer anywhere) get their own, larger caps: nobody observes them
       # a wave holds one kind (silent/live) and one class (normal / an --isolate class): a change of either closes it
       w=1; used=0; usedapps=0; wsil=-1; wcls=-1
-      for (i=1;i<=nc;i++) { r=cl[i]; sil=(clive[r]==0)?1:0
+      for (i=1;i<=nc;i++) { r=cl[i]; if (r in held) continue; sil=(clive[r]==0)?1:0
         capA=sil?silentmax:maxapps; capS=sil?wsize*3:wsize
         if ((used>0 && used+csvc[r] > capS) || (usedapps>0 && usedapps+capp[r] > capA) || (wsil>=0 && wsil!=sil) || (wcls>=0 && wcls!=ccls[r])) { w++; used=0; usedapps=0 }
         wsil=sil; wcls=ccls[r]; wclass[w]=ccls[r]
@@ -113,37 +198,41 @@ cmd_plan(){
       # ---- waves.tsv (detailed; stays in the env)
       f=run "/waves.tsv"
       print "wave","component","service","service_guid","service_org","service_space","valkey_plan","app","app_guid","app_org","app_space","flags" > f
+      if (spl!="") print "wave","component","service","service_guid","service_org","service_space","valkey_plan","app","app_guid","app_org","app_space","flags","held" > heldf
       for (i=1;i<=rows;i++) { k=edge[i]; split(k, kk, SUBSEP); ag=kk[1]; sg=kk[2]; r=comp_of[sg]
         fl=""; if (k in hz) fl=fl "hazard,"; if (k in idle) fl=fl "idle,"; if (k in xs) fl=fl "cross-space,"
         if (nbound[ag]>1) fl=fl "multi-bound,"; if (aplat[ag]=="windows") fl=fl "windows,"
         if (k in nob) { m=nob[k]; gsub(/[ :]+/,"-",m); fl=fl "no-binding:" m "," }
+        if (sg in popen) fl=fl "phase1-open,"
         sub(/,$/,"",fl)
         cid=substr(r,2,8)
+        if (r in held) { print "-", cid, svc[sg], sg, sorg[sg], ssp[sg], splan[sg], app[ag], ag, aorg[ag], asp[ag], fl, held[r] > heldf; continue }
         print cw[r], cid, svc[sg], sg, sorg[sg], ssp[sg], splan[sg], app[ag], ag, aorg[ag], asp[ag], fl > f
         wteams[cw[r] SUBSEP aorg[ag]]=1
       }
       # ---- components.tsv (detailed)
       g=run "/components.tsv"; print "component","wave","services","apps","service_names" > g
-      for (i=1;i<=nc;i++) { r=cl[i]; names=""; n=split(cmembers_s[r], ms, " "); for (j=1;j<=n;j++) names=names (names==""?"":";") svc[ms[j]]
+      for (i=1;i<=nc;i++) { r=cl[i]; if (r in held) continue; names=""; n=split(cmembers_s[r], ms, " "); for (j=1;j<=n;j++) names=names (names==""?"":";") svc[ms[j]]
         print substr(r,2,8), cw[r], csvc[r], capp[r], names > g }
-      # ---- plan-summary.md (AGGREGATES ONLY -- safe to share)
+      # ---- plan-summary.md (AGGREGATES ONLY -- safe to share); every count below is over the PLANNED part (held members skipped)
       h=run "/plan-summary.md"
-      nsvc=0; for (sg in svc) nsvc++; napp=0; for (a in app) napp++
-      nmb=0; for (a in app) if (nbound[a]>1) nmb++
-      nxsvc=0; for (sg in xsvc) nxsvc++; nhzapp=0; for (a in hzapp) nhzapp++
-      nwin=0; for (a in app) if (aplat[a]=="windows") nwin++
-      norg=0; for (a in app) if (!(aorg[a] in orgs)) { orgs[aorg[a]]=1; norg++ }
+      rows-=hrows; nc-=nheld
+      nsvc=0; for (sg in svc) if (!(sg in hs)) nsvc++; napp=0; for (a in app) if (!(a in ha)) napp++
+      nmb=0; for (a in app) if (!(a in ha) && nbound[a]>1) nmb++
+      nxsvc=0; for (sg in xsvc) if (!(sg in hs)) nxsvc++; nhzapp=0; for (a in hzapp) if (!(a in ha)) nhzapp++
+      nwin=0; for (a in app) if (!(a in ha) && aplat[a]=="windows") nwin++
+      norg=0; for (a in app) if (!(a in ha) && !(aorg[a] in orgs)) { orgs[aorg[a]]=1; norg++ }
       ng=0; for (x in ghosts) ng++
       # idle-only services: every connection idle
-      for (i=1;i<=rows;i++){ k=edge[i]; split(k,kk,SUBSEP); if (k in live) slive[kk[2]]=1 }
-      nidlesvc=0; for (sg in svc) if (!(sg in slive)) nidlesvc++
+      for (i=1;i<=rows+hrows;i++){ k=edge[i]; split(k,kk,SUBSEP); if (k in live) slive[kk[2]]=1 }
+      nidlesvc=0; for (sg in svc) if (!(sg in hs) && !(sg in slive)) nidlesvc++
       # component histogram
-      for (i=1;i<=nc;i++){ r=cl[i]; key=(csvc[r]==1 && capp[r]==1)?"1 svc / 1 app": (csvc[r]==1)?"1 svc / n apps": (csvc[r]<=3)?"2-3 svcs":(csvc[r]<=10)?"4-10 svcs":">10 svcs"; hist[key]++ }
+      for (i=1;i<=nc+nheld;i++){ r=cl[i]; if (r in held) continue; key=(csvc[r]==1 && capp[r]==1)?"1 svc / 1 app": (csvc[r]==1)?"1 svc / n apps": (csvc[r]<=3)?"2-3 svcs":(csvc[r]<=10)?"4-10 svcs":">10 svcs"; hist[key]++ }
       printf "# Migration plan summary (aggregates only)\n\ngenerated %s from %s\n\n", now, FILENAME > h
       printf "| metric | value |\n|---|---|\n" > h
       printf "| connections (app↔service, deduped) | %d |\n| services | %d |\n| apps | %d |\n| orgs (≈teams) | %d |\n", rows, nsvc, napp, norg > h
       nex=0; for (x in excluded) nex++
-      printf "| rows skipped (external / no guid) | %d |\n| ghost services excluded (no deployment) | %d (%d rows) |\n", skipped, ng, ghostrows > h
+      printf "| rows skipped (external / no guid) | %d |\n| rows on a Valkey deployment (already migrated; never planned) | %d |\n| ghost services excluded (no deployment) | %d (%d rows) |\n", skipped, vkrows+0, ng, ghostrows > h
       if (svcre!="") printf "| services excluded by --services %s | %d (%d rows) |\n", svcre, nex, exrows > h
       printf "| connections WITHOUT a binding (static-ref / unknown -> team action, tool skips) | %d |\n", nnob > h
       printf "| multi-bound apps (2+ services → 1 restart per wave) | %d |\n| services used across spaces/orgs (joint window + sharing) | %d |\n", nmb, nxsvc > h
@@ -151,16 +240,16 @@ cmd_plan(){
       printf "## Binding-graph components: %d\n\n| shape | count |\n|---|---|\n", nc > h
       for (key in hist) printf "| %s | %d |\n", key, hist[key] > h
       # apps-per-service distribution (how heavy are the shared services)
-      for (sg in svc){ n=sapps[sg]; b=(n==1)?"1 app":(n<=5)?"2-5 apps":(n<=20)?"6-20 apps":(n<=50)?"21-50 apps":">50 apps"; aps[b]++; if (n>maxaps) maxaps=n }
+      for (sg in svc){ if (sg in hs) continue; n=sapps[sg]; b=(n==1)?"1 app":(n<=5)?"2-5 apps":(n<=20)?"6-20 apps":(n<=50)?"21-50 apps":">50 apps"; aps[b]++; if (n>maxaps) maxaps=n }
       printf "\n## Apps per service\n\n| apps bound | services |\n|---|---|\n" > h
       for (b in aps) printf "| %s | %d |\n", b, aps[b] > h
       printf "\nmost-shared service: %d apps (one restart each when its wave runs)\n", maxaps > h
       # services per plan: the Valkey plan mirrors the Redis plan, so this is the VM/disk/quota input (asked 2026-10-21)
-      for (sg in svc) pc[splan[sg]]++
+      for (sg in svc) if (!(sg in hs)) pc[splan[sg]]++
       printf "\n## Services per plan (each gets a Valkey of the same plan -- vCPU / disk / quota input)\n\n| plan | services |\n|---|---|\n" > h
       for (p in pc) printf "| %s | %d |\n", p, pc[p] > h
       # largest components by size, independent of wave ordering
-      for (i=1;i<=nc;i++) big[i]=cl[i]
+      nb=0; for (i=1;i<=nc+nheld;i++) if (!(cl[i] in held)) big[++nb]=cl[i]
       for (i=2;i<=nc;i++){ v=big[i]; j=i-1; while (j>0 && (csvc[big[j]]<csvc[v] || (csvc[big[j]]==csvc[v] && capp[big[j]]<capp[v]))) { big[j+1]=big[j]; j-- } big[j+1]=v }
       printf "\nlargest components (services/apps): " > h
       for (i=1;i<=5 && i<=nc;i++) printf "%s%d/%d", (i>1?", ":""), csvc[big[i]], capp[big[i]] > h
@@ -174,12 +263,88 @@ cmd_plan(){
         niw=0; for (w=1;w<=nw;w++) if (wclass[w]>0) niw++
         printf "\nisolated in total: %d of %d components, %d of %d services, %d of %d apps in the last %d wave(s); the other %d wave(s) carry none of these classes\n", nisoc, nc, nisos, nsvc, nisoa, napp, niw, nw-niw > h
       }
+      if (spl!="") {   # --spaces: what the list selected, what it held back, what it left out -- counts only
+        nmatched=0; for (t in spused) nmatched++; nunm=0; unm=""
+        for (t in sp_os) if (!(t in spused)) { nunm++; unm=unm " " t }; for (t in sp_s) if (!(t in spused)) { nunm++; unm=unm " " t }
+        printf "\n## Scope (--spaces: %d token(s), %d matched a space of the report, %d matched nothing)\n\n| part | components | services | apps |\n|---|---|---|---|\n", nsp, nmatched, nunm > h
+        printf "| planned (every member in a listed space) | %d | %d | %d |\n", nc, nsvc, napp > h
+        printf "| held back: shared with an unlisted space (a component is never split) | %d | %d | %d |\n", hcomp["shared"]+0, hsvc["shared"]+0, happ["shared"]+0 > h
+        printf "| out of scope: every member in an unlisted space | %d | %d | %d |\n", hcomp["outside"]+0, hsvc["outside"]+0, happ["outside"]+0 > h
+        printf "\nheld-back.tsv (stays in the environment) lists every held and out-of-scope connection with the reason.\n" > h
+        printf "plan: --spaces: %d token(s) (%d matched, %d matched nothing%s); held back %d component(s) / %d service(s) / %d app(s) shared with unlisted spaces; %d / %d / %d out of scope -> %s/held-back.tsv\n", nsp, nmatched, nunm, (nunm>0 ? ":" unm : ""), hcomp["shared"]+0, hsvc["shared"]+0, happ["shared"]+0, hcomp["outside"]+0, hsvc["outside"]+0, happ["outside"]+0, run
+      }
+      if (donel!="") { print ndonerows+0, nstill+0, nunkstd+0 > (run "/.plan-done.stats")
+        for (g in dcat) if (dcat[g]=="open" && !((g in svc) && !(g in hs))) print g "\t" ((g in hs) ? "held-back:" held[comp_of[g]] : (g in ghosts) ? "ghost-no-deployment" : (g in excluded) ? "excluded-by-services" : (g in sgseen) ? "no-consumer-row" : "not-in-report") > (run "/.open-reason.tsv") }
+      else if (nstdnodone>0) printf "!! %d report row(s) name a *-redis-standby service: leftovers of a previous phase? plan --done <that run dir> drops the finished ones and plans the open ones again\n", nstdnodone
       printf "\nIP headroom needed: %d Valkeys in total (one per service); per wave as above.\n", nsvc > h
       printf "\nDetailed files (stay in the environment): waves.tsv, components.tsv\n" > h
       printf "plan: %d connections, %d services, %d apps -> %d component(s) in %d wave(s)\n", rows, nsvc, napp, nc, nw
       if (isolate!="") printf "plan: --isolate %s: %d component(s) / %d service(s) / %d app(s) in the last %d wave(s); %d wave(s) carry none of these classes\n", isolate, nisoc, nisos, nisoa, niw, nw-niw
       printf "plan: wrote %s/waves.tsv, %s/components.tsv (detailed) and %s/plan-summary.md (aggregates only -- shareable)\n", run, run, run
-    }' "$rep"
+    }' "$rep" || { rm -f "$donel"; return 1; }
+  [ -n "$DONE_RUN" ] || return 0
+  plan_import_done "$spl" "$donel" "$chkf"
+}
+
+# plan_import_done <spaces list|""> <done list> <check file>: the second half of plan --done. Appends the previous phase's
+#   rows that are not planned again as wave 0 -- the done services (flag phase1) and the open ones that did not make it into
+#   this plan (flag phase1-open; held back, out of scope, ghost, excluded, no consumer row, gone), with scope:in|out under
+#   --spaces -- and imports their ledger lines with wave 0; the re-planned open services' lines come under their new wave.
+#   Nothing of the record is lost: the next phase's plan --done reads it all from this directory (review 2026-12-02, 4).
+#   Everything is built in temp files and moved at the end: a failure leaves no half plan (the awk's files are removed too).
+plan_import_done(){
+  local spl="$1" donel="$2" chkf="$3" old="$DONE_RUN" nd ns nu
+  read -r nd ns nu < "$RUN/.plan-done.stats"; rm -f "$RUN/.plan-done.stats"
+  local w0="$RUN/.wave0.tsv" map="$RUN/.wave-map.json" ltmp="$LEDGER.tmp" reasons="$RUN/.open-reason.tsv"
+  [ -e "$reasons" ] || : > "$reasons"
+  fail_import(){ echo "!! --done: $1 -- nothing written (plan files removed)"; rm -f "$PLAN" "$RUN/components.tsv" "$RUN/plan-summary.md" "$RUN/held-back.tsv" "$chkf" "$w0" "$map" "$ltmp" "$donel" "$reasons" "$RUN/.open.tsv"; exit 1; }
+  # open services: in the new plan -> guid \t new wave; not -> the awk's reason
+  awk -F'\t' -v OFS='\t' '
+    FILENAME==ARGV[1] { if ($2=="open") o[$1]=1; next }
+    FILENAME==ARGV[2] { why[$1]=$2; next }
+    FILENAME==ARGV[3] { if (FNR>1 && !($4 in nw)) nw[$4]=$1; next }
+    END { for (g in o) { if (g in nw) print "replanned", g, nw[g]; else print "not-replanned", g, ((g in why) ? why[g] : "not-in-report") } }' \
+    "$donel" "$reasons" "$PLAN" > "$RUN/.open.tsv" || fail_import "could not read $PLAN"
+  local nopen nnot; nopen=$(grep -c '^replanned' "$RUN/.open.tsv"); nnot=$(grep -c '^not-replanned' "$RUN/.open.tsv")
+  awk -F'\t' -v OFS='\t' 'FILENAME==ARGV[1] { if (FNR>1 && !($4 in nm)) nm[$4]=$3; next } $1=="not-replanned" { print "open-not-replanned", ($2 in nm ? nm[$2] : "?"), $2, "-", "-", "-", "-", $3, "-" }' "$old/waves.tsv" "$RUN/.open.tsv" >> "$chkf"
+  # wave 0 rows: the OLD plan's rows of every service that is not planned again -- done (phase1) and open-not-replanned
+  #   (phase1-open) -- verbatim but wave 0; a flag already there (a chained phase) is not repeated; scope:in|out with --spaces
+  awk -F'\t' -v OFS='\t' -v spl="$spl" "$AWK_SCOPE"'
+    function addflag(fl, x) { if (fl ~ ("(^|,)" x "(,|$)")) return fl; return (fl=="" ? "" : fl ",") x }
+    BEGIN { load_scope(spl) }
+    FILENAME==ARGV[1] { if ($2=="done") d[$1]="phase1"; next }
+    FILENAME==ARGV[2] { if ($1=="not-replanned") d[$2]="phase1-open"; next }
+    FNR==1 { next }
+    ($4 in d) { fl=$12; gsub(/(^|,)scope:(in|out)/, "", fl); sub(/^,/, "", fl); fl=addflag(fl, d[$4])
+      if (spl!="") fl=addflag(fl, (inscope($5,$6) && inscope($10,$11)) ? "scope:in" : "scope:out")
+      $1=0; $12=fl; print }' "$donel" "$RUN/.open.tsv" "$old/waves.tsv" > "$w0" || fail_import "could not read $old/waves.tsv"
+  # the ledger import: done and not-replanned -> wave 0, replanned open -> its new wave; every line keeps its fields and gets src
+  { awk -F'\t' '$2=="done" {print $1 "\t0"}' "$donel"; awk -F'\t' '$1=="replanned" {print $2 "\t" $3} $1=="not-replanned" {print $2 "\t0"}' "$RUN/.open.tsv"; } \
+    | jq -R 'split("\t") | {(.[0]): (.[1]|tonumber)}' | jq -s 'add // {}' > "$map" || fail_import "could not build the wave map"
+  local nold nbad; nold=$(grep -c . "$old/ledger.jsonl"); nbad=$(( nold - $(jq -R -c 'fromjson? // empty' "$old/ledger.jsonl" | grep -c .) ))
+  jq -R -c 'fromjson? // empty' "$old/ledger.jsonl" | jq -c --arg src "$old" --slurpfile m "$map" 'select(.service != null and $m[0][.service] != null) | .wave = $m[0][.service] | .src = $src' > "$ltmp" || fail_import "could not import $old/ledger.jsonl"
+  local nl0 nlw nskip; nl0=$(jq -c 'select(.wave==0)' "$ltmp" | grep -c .); nlw=$(( $(grep -c . "$ltmp") - nl0 )); nskip=$(( nold - nbad - nl0 - nlw ))
+  cat "$w0" >> "$PLAN"; mv "$ltmp" "$LEDGER"
+  # phase 1 in numbers (no names): the summary section and the stdout lines (done = the phase1 rows of wave 0)
+  local dsvc dapp dconn dret dconf dscope="" osvc
+  dsvc=$(awk -F'\t' '$12 ~ /(^|,)phase1(,|$)/ && !s[$4]++' "$w0" | grep -c .); dapp=$(awk -F'\t' '$12 ~ /(^|,)phase1(,|$)/ && !s[$9]++' "$w0" | grep -c .); dconn=$(awk -F'\t' '$12 ~ /(^|,)phase1(,|$)/' "$w0" | grep -c .)
+  osvc=$(awk -F'\t' '$12 ~ /(^|,)phase1-open(,|$)/ && !s[$4]++' "$w0" | grep -c .)
+  dret=$(jq -c 'select(.wave==0 and .app=="" and .step=="retire" and .outcome=="ok") | .service' "$LEDGER" | sort -u | grep -c .)
+  dconf=$(jq -c 'select(.wave==0 and .app=="" and .step=="confirm" and .outcome=="ok") | .service' "$LEDGER" | sort -u | grep -c .)
+  [ -z "$spl" ] || dscope="| of which in the listed spaces (flag scope:in) | $(awk -F'\t' '$12 ~ /(^|,)phase1(,|$)/ && $12 ~ /scope:in/ && !s[$4]++' "$w0" | grep -c .) services, $(awk -F'\t' '$12 ~ /(^|,)phase1(,|$)/ && $12 ~ /scope:in/ && !s[$9]++' "$w0" | grep -c .) apps |"
+  { printf '\n## Previous phase (--done %s)\n\n| part | count |\n|---|---|\n' "$old"
+    printf '| migrated before, carried as wave 0 (flag phase1) | %d services, %d apps, %d connections |\n' "$dsvc" "$dapp" "$dconn"
+    [ -z "$dscope" ] || printf '%s\n' "$dscope"
+    printf '| of which confirmed / retired | %d / %d |\n' "$dconf" "$dret"
+    printf '| touched before but not finished, planned again (flag phase1-open) | %d services |\n' "$nopen"
+    printf '| touched before, NOT planned again -- carried in wave 0 with their history (flag phase1-open) | %d services (%d with rows) |\n' "$nnot" "$osvc"
+    printf '| report rows of a finished service whose standby still has a consumer | %d |\n' "$ns"
+    printf '| report rows of a *-redis-standby the record does not know | %d |\n' "$nu"
+    printf '| ledger lines imported (wave 0 / re-planned) | %d / %d (%d unparsable, %d without a known service, skipped) |\n' "$nl0" "$nlw" "$nbad" "$nskip"
+    printf '\nphase1-check.tsv (stays in the environment) names the not-planned-again services with the reason and the rows of the standby lines. Wave 0 is read-only for apply, provision, preflight and dry-run; status, provision-check, name-check, confirm, retire and rollback work on it. Run provision-check after this plan: it re-reads every wave 0 service from CF and BOSH.\n'; } >> "$RUN/plan-summary.md"
+  echo "plan: --done $old: $dsvc service(s) / $dapp app(s) / $dconn connection(s) migrated before -> wave 0 ($dconf confirmed, $dret retired); $nopen open service(s) planned again (phase1-open), $nnot not planned again (carried in wave 0); ledger: $nl0 + $nlw line(s) imported, $nbad unparsable + $nskip without a known service skipped"
+  [ "$((ns+nu+nnot))" = 0 ] || echo "plan: --done: $ns row(s) still use a finished service's standby, $nu row(s) name an unknown *-redis-standby, $nnot open service(s) not planned again -> $chkf (names and reasons; stays in the environment)"
+  rm -f "$w0" "$map" "$RUN/.open.tsv" "$donel" "$reasons"
 }
 
 # ---- the ONE rule: an app's (or service's) state = its last ledger event -----------------------
@@ -203,7 +368,7 @@ ledger_states(){
                else "" end) ] | @tsv'
 }
 wave_started(){ [ -s "$LEDGER" ] || { echo "-"; return; }
-  ledger_lines | jq -r --arg w "$WAVE" 'select(($w=="" or (.wave|tostring)==$w) and .step!="name-check") | .ts' | sort | head -1 | cut -c12-19; }   # name-check runs days before the wave
+  ledger_lines | jq -r --arg w "$WAVE" 'select(($w=="" or (.wave|tostring)==$w) and .step!="name-check" and .src==null) | .ts' | sort | head -1 | cut -c12-19; }   # name-check runs days before the wave; imported lines (plan --done) are the previous phase's
 
 cmd_status(){
   [ -s "$PLAN" ] || { echo "no $PLAN -- run: migrate.sh plan <merged_report.csv>"; exit 1; }
@@ -331,6 +496,7 @@ ledger_done(){ [ -s "$LEDGER" ] || return 0
 # Steps already recorded ok in the ledger are marked DONE and skipped by apply (idempotent).
 cmd_dryrun(){
   [ -n "$WAVE" ] || { echo "usage: migrate.sh dry-run --wave N [--run dir]"; exit 1; }
+  wave0_guard "$WAVE"
   [ -s "$PLAN" ] || { echo "no $PLAN"; exit 1; }
   local rows; rows=$(wave_rows "$WAVE"); [ -n "$rows" ] || { echo "wave $WAVE: no rows in $PLAN"; exit 1; }
   local nsvc napp norg; nsvc=$(printf '%s\n' "$rows" | cut -f4 | sort -u | wc -l | tr -d ' ')
@@ -400,6 +566,7 @@ cmd_dryrun(){
 # preflight --wave N: read-only checks; FAIL = apply must not run. Prints the blast radius.
 cmd_preflight(){
   [ -n "$WAVE" ] || { echo "usage: migrate.sh preflight --wave N [--run dir]"; exit 1; }
+  wave0_guard "$WAVE"
   [ -s "$PLAN" ] || { echo "no $PLAN"; exit 1; }
   local rows; rows=$(wave_rows "$WAVE"); [ -n "$rows" ] || { echo "wave $WAVE: no rows in $PLAN"; exit 1; }
   local fails=0 warns=0
@@ -460,6 +627,7 @@ cmd_preflight(){
       pcl=$(awk -F'\t' -v g="$sg" 'NR>1 && $3==g' "$pcf" 2>/dev/null | tail -1)
       pvk=$(printf '%s' "$pcl" | cut -f4); pres=$(printf '%s' "$pcl" | cut -f11); pbosh=$(printf '%s' "$pcl" | cut -f13); pts=$(printf '%s' "$pcl" | cut -f14)
       if [ -z "$pcl" ]; then fail "service $name: no provision-check line for it -- run: provision-check --wave $WAVE (the hollow-Valkey check; needs BOSH)"
+      elif [ "$pres" = RETIRED ]; then ok "service $name: retired (standby deleted) -- nothing to apply for it"
       elif [ "$pvk" != "$(svc_note_guid "$sg")" ]; then fail "service $name: provision-check line is for another valkey (${pvk:0:8}, ledger has $vk8) -- run: provision-check --wave $WAVE"
       elif [ "$pres" != OK ]; then fail "service $name: provision-check said $pres -- fix it, then provision-check --wave $WAVE again"
       elif [ "$pbosh" != present ]; then fail "service $name: provision-check did not see a BOSH deployment for valkey $vk8 (bosh=$pbosh) -- run provision-check with BOSH (no --no-bosh)"
@@ -1013,6 +1181,7 @@ provision_wave(){
 }
 cmd_provision(){
   local list; list=$(wave_list); [ -n "$list" ] || { echo "usage: migrate.sh provision --wave N | --waves A-B [--service X] [--max-inflight N] [--yes] [--run dir]"; exit 1; }
+  wave0_guard "$list"
   [ -s "$PLAN" ] || { echo "no $PLAN"; exit 1; }
   [ -z "${MAXINFLIGHT:-}" ] || [[ "$MAXINFLIGHT" =~ ^[1-9][0-9]*$ ]] || { echo "!! --max-inflight: a whole number above 0 (the director's free workers), got '$MAXINFLIGHT' -- nothing done"; exit 1; }
   STOP_REQ=0; trap 'STOP_REQ=1; echo; echo "!! Ctrl-C: the running step completes and is recorded, then provision stops"' INT
@@ -1153,9 +1322,13 @@ cmd_provcheck(){
     if [ -z "${ORN[$so]:-}" ]; then j=$(cfcurl "/v3/organizations/$so"); cf_json_ok "$j" || return 1
       local on; on=$(printf '%s' "$j" | jq -r '.name // empty'); [ -n "$on" ] || return 1; ORN[$so]="$on"; fi
     SPN[$1]="$sn"; SPO[$1]="$so"; }   # the cache entry is written only once space AND org are known (a failed org GET must not poison it)
-  local w sg name sorg ssp plan flags nsvc=0 nok=0 nmiss=0 nmis=0 nerr=0 nstg=0 ncut=0 nhol=0 nbosh=0 nbchk=0
+  local w sg name sorg ssp plan flags nsvc=0 nok=0 nmiss=0 nmis=0 nerr=0 nstg=0 ncut=0 nhol=0 nbosh=0 nbchk=0 nret=0
   for w in $list; do
     while IFS=$'\t' read -r sg name sorg ssp plan flags; do [ -n "$sg" ] || continue
+      # a retired service (wave 0 of a plan --done) has no standby to read any more: counted apart, never MISSING
+      if [ "$(ledger_lines | jq -r --arg s "$sg" 'select(.service==$s and .app=="" and .step=="retire" and .outcome=="ok") | .step' | tail -1)" = retire ]; then
+        nret=$((nret+1)); printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$w" "$name" "$sg" "-" "-" "-" "-" "-" "-" "-" RETIRED "standby deleted (retire recorded) -- not checked" "-" "$checked_at" >> "$out"
+        printf '%-8s wave %-3s %-40s %s\n' RETIRED "$w" "$name" "standby deleted (retire recorded) -- not checked"; continue; fi
       nsvc=$((nsvc+1)); local res detail="" vk="" vn="-" vpn="-" vpo="-" vlo="-" rpn="-" on="-" spn="-" bdep="-" j vj
       j=$(cfcurl "/v3/service_instances/$sg")
       if ! cf_json_ok "$j"; then res=API-ERROR; detail="GET redis: $(printf '%s' "$j" | jq -r '.errors[0].detail // "no JSON"' 2>/dev/null)"
@@ -1214,8 +1387,9 @@ cmd_provcheck(){
   done
   echo "written: $out"
   case "$bosh_mode" in on) bosh_note="$nbosh of $nbchk valkeys have a deployment";; error) bosh_note="listing FAILED";; esac
-  if [ "$nsvc" -gt 0 ] && [ "$nok" = "$nsvc" ]; then echo "PROVISION-CHECK: OK ($nok of $nsvc ok: $nstg staged, $ncut cut-over; 0 missing, 0 mismatched, 0 hollow, 0 api-errors; bosh: $bosh_note)"
-  else echo "PROVISION-CHECK: FAIL ($nok of $nsvc ok, $nmiss missing, $nmis mismatched, $nhol hollow, $nerr api-errors; bosh: $bosh_note)"; exit 1; fi
+  local retnote=""; [ "$nret" = 0 ] || retnote="; $nret retired, not checked"
+  if [ "$nsvc" -gt 0 ] && [ "$nok" = "$nsvc" ]; then echo "PROVISION-CHECK: OK ($nok of $nsvc ok: $nstg staged, $ncut cut-over; 0 missing, 0 mismatched, 0 hollow, 0 api-errors; bosh: $bosh_note$retnote)"
+  else echo "PROVISION-CHECK: FAIL ($nok of $nsvc ok, $nmiss missing, $nmis mismatched, $nhol hollow, $nerr api-errors; bosh: $bosh_note$retnote)"; exit 1; fi
 }
 # name-sync --wave N | --waves A-B: for every rename the ledger holds (Redis -> standby, staged Valkey -> name)
 #   read Blacksmith's copy back through SAFE_RUN and set the ones that differ. The check-after-one-
@@ -1272,6 +1446,9 @@ cmd_namecheck(){
   local w sg name cmd out t0 ms kind text tot=0 tins=0 tuns=0 tseed=0 tmis=0 tabs=0 tnone=0 bad=0
   for w in $list; do WAVE="$w"
     local rows; rows=$(wave_rows "$w" | awk -F'\t' '!seen[$4]++ {print $4"\t"$3}'); [ -n "$rows" ] || { echo "wave $w: no rows in $PLAN"; bad=1; continue; }
+    local retired; retired=$(ledger_lines | jq -r 'select(.app=="" and .step=="retire" and .outcome=="ok") | .service' | sort -u)   # a retired standby has no secret any more: never a NO ROOT alarm
+    if [ -n "$retired" ]; then while IFS=$'\t' read -r sg name; do say "   $name: RETIRED (standby deleted) -- not checked"; done < <(printf '%s\n' "$rows" | grep -F -f <(printf '%s\n' "$retired") || true)
+      rows=$(printf '%s\n' "$rows" | grep -v -F -f <(printf '%s\n' "$retired") || true); [ -n "$rows" ] || continue; fi
     local n; n=$(printf '%s\n' "$rows" | wc -l | tr -d ' ')
     cmd=""; while IFS=$'\t' read -r sg name; do cmd="${cmd:+$cmd; }safe get secret/$sg:instance_name 2>&1 | sed 's/^/NC $sg /'"; done <<< "$rows"
     t0=$(date +%s); out=$(safe_x "$sr" "$cmd"); cmdlog SAFE "name-check wave $w: get x$n" "$?"; ms=$(( ($(date +%s)-t0)*1000 ))
@@ -1623,6 +1800,7 @@ apply_apps(){
 cmd_apply(){
   local list; list=$(wave_list)
   [ -n "$list" ] || { echo "usage: migrate.sh apply --wave N | --waves A-B [--service X] [--yes] [--force] [--run dir]"; exit 1; }
+  wave0_guard "$list"
   [ -s "$PLAN" ] || { echo "no $PLAN"; exit 1; }
   [ -z "${MAXINFLIGHT:-}" ] || [[ "$MAXINFLIGHT" =~ ^[1-9][0-9]*$ ]] || { echo "!! --max-inflight: a whole number above 0 (the director's free workers), got '$MAXINFLIGHT' -- nothing done"; exit 1; }
   STOP_REQ=0; trap 'STOP_REQ=1; echo; echo "!! Ctrl-C: the running step completes and is recorded, then apply stops"' INT
@@ -1664,7 +1842,8 @@ cmd_rollback(){
   write_inventory; wave_unlock   # the inventory is a derived view: names back / a voided create must show in it now, not at the next apply
   [ -z "$NAMES_FAILED" ] || { echo "!! names not restored ($R_NAMES) -- fix, then rollback --wave $WAVE --service $NAME again; status --wave $WAVE"; return 1; }
   [ "$(app_last_any_fail "$SG")" = 0 ] || { echo "!! some apps did not roll back -- status --wave $WAVE"; return 1; }
-  echo "rolled back -- status --wave $WAVE; re-migrate later with: apply --wave $WAVE --service $NAME"
+  if [ "$WAVE" = 0 ]; then echo "rolled back -- status --wave 0; it is open again in the previous phase's record: it comes back into a plan at the next re-scan + plan --done $RUN into a new --run"
+  else echo "rolled back -- status --wave $WAVE; re-migrate later with: apply --wave $WAVE --service $NAME"; fi
 }
 app_last_any_fail(){ # 1 if any app of the service has a last event rollback:fail
   ledger_lines | jq -rs --arg s "$1" '[.[] | select(.service==$s and .app!="")] | group_by(.app) | map(last) | map(select(.step=="rollback" and .outcome=="fail")) | length > 0' | grep -q true && echo 1 || echo 0; }
@@ -1740,6 +1919,6 @@ case "$SUB" in
   rollback)  cmd_rollback ;;
   confirm)   cmd_confirm ;;
   retire)    cmd_retire ;;
-  *) echo "usage: migrate.sh plan <report.csv> | name-check [--fix] [--wave N|--waves A-B] | provision --wave N|--waves A-B [--yes] | provision-status [--wave N] | provision-check [--waves A-B] [--no-bosh] | preflight --wave N [--free-ips N] | dry-run --wave N | apply --wave N|--waves A-B [--yes] | status [--wave N] | name-sync --wave N|--waves A-B"
+  *) echo "usage: migrate.sh plan <report.csv> [--services ERE] [--spaces FILE] [--done OLD-RUN] | name-check [--fix] [--wave N|--waves A-B] | provision --wave N|--waves A-B [--yes] | provision-status [--wave N] | provision-check [--waves A-B] [--no-bosh] | preflight --wave N [--free-ips N] | dry-run --wave N | apply --wave N|--waves A-B [--yes] | status [--wave N] | name-sync --wave N|--waves A-B"
      echo "       rollback --wave N --service Y [--app X] [--reason ..] | confirm --wave N --service Y --by <team> [--grace 336h] | retire --wave N --service Y [--no-census] [--force]   (all: --run <dir>)"; exit 1 ;;
 esac

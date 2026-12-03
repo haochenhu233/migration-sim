@@ -105,9 +105,59 @@ cat runs/<env>/plan-summary.md
 - Connections whose method is not `cf-bind` (hardcoded address, UPS) are flagged
   `no-binding:<method>` — the tool cannot rebind them; preflight, dry-run and apply list them as
   **team action**.
+- `--spaces <file>` keeps only the spaces listed in the file: names separated by commas or newlines,
+  `#` comments allowed, a name is either `space` (that space in every org) or `org/space`. The decision
+  is taken per component, never per row: a component is planned only when **every** service and app in
+  it sits in a listed space. A component with one foot outside is **held back** (the warning: a Redis of
+  a listed space with a consumer elsewhere, or the reverse), one entirely outside is out of scope.
+  Neither is planned; both are written to `held-back.tsv` (names, stays in the env) with the reason,
+  and counted in the summary's "Scope" table. A listed name that matches nothing in the report is
+  printed on stdout. Combine with `--services` as needed.
 
 Output: `waves.tsv` (the plan, names inside — stays in the env), `components.tsv`,
-`plan-summary.md` (**aggregates only — the file to paste out**).
+`plan-summary.md` (**aggregates only — the file to paste out**), and with `--spaces` `held-back.tsv`.
+
+### 3a. A second phase on top of a half-finished one — `--done`
+
+When a previous phase stopped part-way (some services cut over, some rolled back, Valkeys staged for
+some), re-scan the **whole** foundation, keep the old run directory as it is, and plan the new phase
+into a **new** run directory with the old one as `--done`:
+
+```bash
+bash migrate.sh plan ~/redis-scan/<new scan>/merged_report.csv --run runs/<env>-2 --done runs/<env> \
+     --spaces runs/<env>-2/spaces.txt --services '<ERE>' --wave-size 10 --max-apps 40
+bash migrate.sh status --run runs/<env>-2                 # wave 0 = what the previous phase finished
+bash migrate.sh provision-check --run runs/<env>-2        # re-reads every wave 0 service from CF and BOSH
+```
+
+What `--done` does, from the old ledger and plan:
+
+- A service is **finished** when both renames stand and every bound app's last event is `verify ok`
+  (confirmed and retired ones included). Its rows leave the new report (its standby has no consumer);
+  its old plan rows are carried into the new `waves.tsv` as **wave 0** with the flag `phase1`, and its
+  ledger lines are imported with wave 0. `status` shows them; `status --wave 0` lists them; `confirm`,
+  `retire` and `rollback --wave 0 --service X` work on them, so the close-out of the previous phase
+  happens in the new directory. `apply`, `provision`, `preflight` and `dry-run` refuse wave 0.
+- A service the old phase **touched but did not finish** (rolled back, staged only, half done) is planned
+  again from the new report under its base name, flagged `phase1-open`, and its old ledger lines come
+  along under the new wave number: `status --wave N` shows the rollback, and `apply` redoes everything
+  after it, adopting the staged Valkey it finds. One that is not in the new plan (held back or out of
+  scope by `--spaces`, excluded by `--services`, gone from the report) is carried in wave 0 as well, flag
+  `phase1-open`, with its history, and listed in `phase1-check.tsv` with the reason: nothing of the
+  record is lost, and the next phase's `--done` plans it again from this directory.
+- A standby still carrying a consumer (an app or an external connection on `<name>-redis-standby`) and a
+  standby the record does not know are listed in `phase1-check.tsv` and counted; `retire` would refuse
+  the first kind anyway.
+- The summary gets a "Previous phase" table (counts only). With `--spaces`, wave 0 rows also carry
+  `scope:in` or `scope:out`, and the table says how many finished services are in the listed spaces.
+
+Rules: the new run directory must have no ledger yet (the import happens once); the old directory is
+then an archive — do not run `confirm` or `retire` there any more. A `plan` without `--done` into a
+directory whose ledger holds an imported record is refused; into one with an ordinary ledger it prints
+a warning: the ledger's wave numbers belong to the previous plan. A `rollback --wave 0` works and makes
+that service open again; it comes back into a plan at the next re-scan + `--done`. Rows of a Valkey
+deployment in the report (a scan with `RCD_INCLUDE_VALKEY`, or the migrated apps seen from the Valkey
+side) are never planned; the summary counts them.
 
 Review `waves.tsv` by eye: a service that spans several teams needs a joint window; a
 `hazard` flag means a bound app also hardcodes the address (the team fixes the env var before
@@ -131,9 +181,10 @@ A dead vault session is reported as such and nothing is recorded. `preflight` WA
 not in sync and on waves never checked; it does not block. Without `name-check`, `apply` still
 seeds an unset root with the standby name.
 
-If a ledger from an earlier plan is in the run dir, move it aside first
-(`mv runs/<env>/ledger.jsonl runs/<env>/ledger-<date>.jsonl`): the new plan's GUIDs differ and
-a clean ledger keeps `status` readable.
+If a ledger from an earlier plan is in the run dir, do not plan over it: for a second phase use
+`--done` into a new run dir (3a); for a plan that replaces a never-applied one, move the ledger aside
+first (`mv runs/<env>/ledger.jsonl runs/<env>/ledger-<date>.jsonl`), since its wave numbers belong to
+the old plan and `status --wave N` would mix them.
 
 ---
 
@@ -387,7 +438,7 @@ connected (an app with copied credentials), then asks twice. The only irreversib
 
 | yes — no names inside | no — names inside, stays on the bastion |
 |---|---|
-| `plan-summary.md` | `waves.tsv`, `components.tsv`, `merged_report*.csv` |
+| `plan-summary.md` | `waves.tsv`, `components.tsv`, `held-back.tsv`, `phase1-check.tsv`, `merged_report*.csv` |
 | the `PROVISION-CHECK:` line, the `PREFLIGHT:` line, the blast-radius line | `provision-check.tsv`, `preflight-wave-N.log`, `inventory.tsv` |
 | `provision-status` / `status` TOTAL lines, the `attention:` block (guids) | `status --wave N`, `status/failed.tsv`, the ledger |
 | `time` outputs, the ms numbers lines, counts | `dry-run` output, `commands.log` |

@@ -113,7 +113,19 @@ purpose. **Review by eye:** `waves.tsv` — a wave that spans many orgs needs a 
 `hazard` or `no-binding:*` flag is a team action before that wave. The `wave` column can be edited
 by hand before provisioning.
 
-**Leaves the env:** `plan-summary.md` (counts only). `waves.tsv` stays.
+**Only some spaces.** `--spaces spaces.txt`, a file with the space names (`dev, test` or one per
+line; `org/space` when the name exists in several orgs). A component is planned only when every service
+and app in it is in a listed space; one that reaches outside is held back, listed in `held-back.tsv`,
+counted in the summary. Nothing is split and nothing outside the list is touched.
+
+**A second phase.** When an earlier phase stopped part-way, re-scan everything, keep the old run
+directory, and plan into a new one with the old as `--done runs/<env>`. What the earlier phase finished
+comes along as **wave 0** (`status` shows it, `apply` refuses it), what it started but did not finish is
+planned again with its history, and `phase1-check.tsv` names the leftovers to look at (a standby that
+still has a consumer). Run `provision-check` right after: it re-reads the wave 0 services too.
+RUNBOOK §3a has the details.
+
+**Leaves the env:** `plan-summary.md` (counts only). `waves.tsv`, `held-back.tsv`, `phase1-check.tsv` stay.
 
 ## 3. Name-check — Blacksmith's copy of the names
 
@@ -271,7 +283,7 @@ twice. It is the only irreversible step in the whole path.
 
 | yes — no names inside | no — names inside, stays on the bastion |
 |---|---|
-| `plan-summary.md` | `waves.tsv`, `components.tsv`, `merged_report*.csv` |
+| `plan-summary.md` | `waves.tsv`, `components.tsv`, `held-back.tsv`, `phase1-check.tsv`, `merged_report*.csv` |
 | the `PROVISION-CHECK:` line, the `PREFLIGHT:` line, the blast-radius line | `provision-check.tsv`, `preflight-wave-N.log`, `inventory.tsv` |
 | `provision-status` / `status` TOTAL lines, the `attention:` block (guids) | `status --wave N`, `status/failed.tsv`, the ledger |
 | `time` outputs, counts | `dry-run` output, `commands.log` |
