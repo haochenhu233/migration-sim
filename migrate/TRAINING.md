@@ -4,7 +4,7 @@ This is the runbook for someone taking over the migration. It says what each ste
 it exists, what a good result looks like, and what to do when it does not. It does not explain
 the code; `RUNBOOK.md` has every option.
 
-Everything runs on the foundation's bastion, in `tmux`, from two directories you were given:
+Everything runs on the foundation's bastion, from two directories you were given:
 `~/redis-migrate` (the migration tool: `migrate.sh`, `free-ips.sh`, this file, `RUNBOOK.md`,
 `ROLLBACK-CAUSES.md`) and `~/redis-scan` (the scan: `redis-consumer-discovery.sh` and its helpers,
 `USAGE.md`). If they live somewhere else, read the paths accordingly. `<env>` is the genesis
@@ -42,7 +42,6 @@ directory says which build it is; a newer build replaces the whole directory (ne
 ## 0. Access — once per bastion, renewed each day
 
 ```bash
-tmux new -s mig                      # the bastion logs idle sessions out; provision and apply run long
 cd ~/redis-migrate && cat VERSION    # the build you are running
 cf curl /v3/info | head -3           # admin login at this foundation
 genesis @<env> b env                 # BOSH through genesis; stores the vault session for this terminal
@@ -279,7 +278,8 @@ twice. It is the only irreversible step in the whole path.
 
 ## Habits
 
-- `tmux` always; `genesis @<env> b env` at the start of every terminal that will run a tool.
+- `genesis @<env> b env` at the start of every terminal that will run a tool. `provision` and `apply`
+  run long: keep that terminal open until the closing line.
 - Never pipe `genesis … b …` to `head`; redirect to a file.
 - Never `eval "$(genesis … --connect)"` in your own shell.
 - `provision-check` the morning of the window, even if it passed yesterday.

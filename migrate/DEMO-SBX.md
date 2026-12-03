@@ -41,7 +41,6 @@ bash ~/work/genesis-community/redis-to-valkey-migration/migration-sim/scripts/ma
 scp ~/work/genesis-community/redis-to-valkey-migration/bundles/redis-{scan,migrate}.tgz <bastion>:~/
 
 # on the bastion
-tmux new -s demo
 cd ~ && rm -rf redis-scan redis-migrate && tar xzf redis-scan.tgz && tar xzf redis-migrate.tgz && cat redis-migrate/VERSION redis-scan/VERSION
 cd ~/ocfp/migration-sim && git pull                                     # your helpers; same commit as the migrate bundle
 mkdir -p ~/redis-migrate/runs/sbx && cp ~/ocfp/migration-sim/runs/sbx/{vault.conf,bosh.conf,safe-run.sh,README} ~/redis-migrate/runs/sbx/   # vault.conf holds the relative path runs/sbx/safe-run.sh -- fine from ~/redis-migrate
@@ -75,8 +74,9 @@ The scan will flag it `static-ref: env-key`, `plan --isolate hazard` will put th
 the last wave, and you can show `env-exempt.txt` as the way to tell the scan a name is harmless.
 Remove it after the demo (`cf unset-env …`) so the next rehearsal starts clean.
 
-Open on your screen: three tmux windows — `drive` (commands), `watch` (`status`), `notes` (this
-file). On theirs: `TRAINING.md` and `ROLLBACK-CAUSES.md`.
+Open on your screen: three terminals — one for the commands, one for `status`, one with this file.
+On theirs: `TRAINING.md` and `ROLLBACK-CAUSES.md`. They work from their own bastion, not yours: the
+run directory and its ledger exist only on yours, so during the session they tell you what to type.
 
 ## The session
 
@@ -124,7 +124,7 @@ bash free-ips.sh --network <services net> --cloud-config <cc name> --plan runs/s
 time bash migrate.sh provision --waves 1-2 --max-inflight 4 --run runs/sbx
 ```
 
-While it builds (window `watch`: `watch -n 10 "cf services -o <scla org> | grep valkey-staged"`):
+While it builds (the status terminal: `watch -n 10 "cf services -o <scla org> | grep valkey-staged"`):
 tell the hollow story in three sentences — the broker's hourly cleanup deletes a create whose
 BOSH task has not started; CF still says succeeded; `--max-inflight` keeps creates below the
 workers so none queues. Show the gate line `--max-inflight 4: … next create waits` when it
@@ -149,7 +149,7 @@ at the rollback column: every step knows its undo before it runs.
 
 ### S5. Apply wave 1 (15 min)
 
-Window `watch`: `watch -n 5 -c "bash migrate.sh status --run runs/sbx"`.
+The status terminal: `watch -n 5 -c "bash migrate.sh status --run runs/sbx"`.
 
 ```bash
 bash runs/sbx/safe-run.sh "safe get secret/<a wave-1 redis guid>:instance_name"
@@ -178,10 +178,11 @@ env var) — it is the seeded hazard from S1.
 
 ### S7. They drive wave 2 (15 min)
 
-Hand over the keyboard. They run, from `TRAINING.md`: `provision-check --wave 2`,
-`preflight --wave 2`, `apply --wave 2`, `status --wave 2`, `name-sync --wave 2`, one `cf env`,
-one `/check`. You only answer questions. Watch for: running a tool before `genesis … b env`, piping
-genesis to `head`, pasting `status --wave 2` (names) into chat instead of the TOTAL line.
+They drive, you type: they read the commands off `TRAINING.md` and tell you each one, including the
+options -- `provision-check --wave 2`, `preflight --wave 2`, `apply --wave 2`, `status --wave 2`,
+`name-sync --wave 2`, one `cf env`, one `/check`. You type exactly what they say and only answer
+questions. Watch for: a tool before `genesis … b env`, piping genesis to `head`, asking for
+`status --wave 2` (names) to be pasted into chat instead of the TOTAL line.
 
 ### S8. Close (5 min)
 
@@ -190,10 +191,13 @@ bash migrate.sh status --run runs/sbx            # TOTAL line: what may be paste
 bash ~/ocfp/migration-sim/verify/snapshot.sh after-wave2; jq -r '[.server] | @tsv' ~/ocfp/migration-sim/verify/data/*after-wave2.jsonl | sort | uniq -c
 ```
 
-Homework, written on the board: provision `--waves 3-<last>`, `provision-check`, apply
-`--waves 3-<last>` in two lanes. Then you (not they) reset: from `~/redis-migrate`,
-`bash ~/ocfp/migration-sim/scripts/reset-scaled.sh --run runs/sbx --go`, and they do the whole thing once
-more alone. A script change during the week means a rebuilt bundle and the whole directory replaced on the
+After the session, reset SBX from your bastion (`bash ~/ocfp/migration-sim/scripts/reset-scaled.sh --run runs/sbx --go`
+from `~/redis-migrate`; your ledger covers waves 1-2). Homework, written on the board: on their own bastion,
+with their own copies of the two bundles, the whole path alone -- `runs/sbx` from RUNBOOK §1 (vault.conf,
+bosh.conf, safe-run.sh), scan, `plan` with the S2 options, `provision --waves 1-<last> --max-inflight 4`,
+`provision-check`, `apply` in two lanes, `status`. At the end they put SBX back themselves, with the
+commands they already know: `rollback --wave N --service <name>` for every service (TRAINING §7), then
+`cf delete-service <name>-valkey-staged` for every staged Valkey. The run directory stays on their bastion. A script change during the week means a rebuilt bundle and the whole directory replaced on the
 bastion, never a single file copied in. Point at the "What may be pasted out" table one last time.
 
 ## If something goes wrong during the demo
@@ -205,7 +209,7 @@ bastion, never a single file copied in. Point at the "What may be pasted out" ta
 | `preflight` FAIL "no provision-check line" | `provision-check --wave N` | "the gate" |
 | vault prompt inside a tool | Ctrl-C, `genesis @sbx-us b env`, re-run | "every terminal, every day" |
 | an app rolls back by itself | `status --wave 1`, `cf logs <app> --recent`, `ROLLBACK-CAUSES.md` | "a rollback is information" |
-| the bastion logs you out | `tmux attach -t demo` | "tmux, always" |
+| your terminal dies mid-`apply` | open a new one, `genesis @sbx-us b env`, re-run the same `apply` | "every command continues where it stopped" |
 
 ## Rehearsal checklist — fill this in and send it to me
 

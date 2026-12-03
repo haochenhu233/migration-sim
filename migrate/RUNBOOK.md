@@ -30,11 +30,10 @@ does not repeat.
 
 Needed on the bastion: an **admin `cf` login** at the foundation (`cf curl /v3/info` answers);
 a **vault session for genesis** (the BOSH half of `provision-check` and `free-ips.sh` go through
-`genesis @<env> b …`); `jq`; and `tmux` — the bastion logs idle sessions out, and `provision`
-and `apply` run for hours.
+`genesis @<env> b …`); and `jq`. `provision` and `apply` run for hours: keep their terminal open
+until the closing line (a closed terminal is recovered by re-running the same command, see §7).
 
 ```bash
-tmux new -s mig            # later: tmux attach -t mig
 cd ~/redis-migrate && cat VERSION      # the build you are running; a newer build replaces the whole directory
 mkdir -p runs/<env>
 
@@ -276,7 +275,7 @@ A WARN never blocks. A service **without a Valkey** yet gives a WARN ("apply cre
 
 ## 7. Apply — the cutover
 
-One terminal per lane, each in `tmux`; a lane is a range of waves run back-to-back.
+One terminal per lane; a lane is a range of waves run back-to-back.
 
 When a service rolls back, read the app's log against **[`ROLLBACK-CAUSES.md`](ROLLBACK-CAUSES.md)**
 before touching anything: every rollback so far is one of six causes there, with its signature, its
