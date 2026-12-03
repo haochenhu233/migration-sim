@@ -2,11 +2,14 @@
 
 This is the runbook for someone taking over the migration. It says what each step does, why
 it exists, what a good result looks like, and what to do when it does not. It does not explain
-the code; `RUNBOOK.md` has every option and `DESIGN.md` the reasons behind the design.
+the code; `RUNBOOK.md` has every option.
 
-Everything runs on the foundation's bastion, in `tmux`, from `~/ocfp/migration-sim`
-(the tool) and `~/ocfp/redis-consumer-discovery` (the scan). `<env>` is the genesis
-environment name; the run directory is `runs/<env>`. SBX: `sbx-us`, `runs/sbx`.
+Everything runs on the foundation's bastion, in `tmux`, from two directories you were given:
+`~/redis-migrate` (the migration tool: `migrate.sh`, `free-ips.sh`, this file, `RUNBOOK.md`,
+`ROLLBACK-CAUSES.md`) and `~/redis-scan` (the scan: `redis-consumer-discovery.sh` and its helpers,
+`USAGE.md`). If they live somewhere else, read the paths accordingly. `<env>` is the genesis
+environment name; the run directory is `runs/<env>` inside `~/redis-migrate`. `VERSION` in each
+directory says which build it is; a newer build replaces the whole directory (never a single file).
 
 ## The idea in four sentences
 
@@ -40,7 +43,7 @@ environment name; the run directory is `runs/<env>`. SBX: `sbx-us`, `runs/sbx`.
 
 ```bash
 tmux new -s mig                      # the bastion logs idle sessions out; provision and apply run long
-cd ~/ocfp/migration-sim && git pull
+cd ~/redis-migrate && cat VERSION    # the build you are running
 cf curl /v3/info | head -3           # admin login at this foundation
 genesis @<env> b env                 # BOSH through genesis; stores the vault session for this terminal
 cat runs/<env>/vault.conf runs/<env>/bosh.conf
@@ -57,14 +60,14 @@ to reach the last two; they are written once per foundation (RUNBOOK §1) and ne
 ## 1. Scan — who uses which Redis
 
 ```bash
-cd ~/ocfp/redis-consumer-discovery
+cd ~/redis-scan
 D=./scan-$(date +%F-%H%M)
 bash redis-consumer-discovery.sh run        <env> --path $D   # live connections, seen from the Redis side
 bash redis-consumer-discovery.sh scan-apps  <env> --path $D   # bindings, env vars, manifests (CF side)
 bash redis-consumer-discovery.sh list-redis <env> --path $D   # which Redis deployments exist in BOSH
 bash redis-consumer-discovery.sh scan-ups   <env> --path $D   # user-provided services with copied credentials
 bash redis-consumer-discovery.sh merge      <env> --path $D   # -> $D/merged_report.csv
-cd ~/ocfp/migration-sim
+cd ~/redis-migrate
 ```
 
 **Why two directions.** A binding says an app *may* use a Redis; a live connection says it
@@ -92,7 +95,7 @@ of the report is incomplete and `merge` says so. Log in with an admin and run `s
 ## 2. Plan — waves
 
 ```bash
-bash migrate/migrate.sh plan ~/ocfp/redis-consumer-discovery/<scan dir>/merged_report.csv \
+bash migrate.sh plan ~/redis-scan/<scan dir>/merged_report.csv \
      --run runs/<env> --services '<ERE of our service names>' --wave-size 10 --max-apps 40
 cat runs/<env>/plan-summary.md
 column -ts $'\t' runs/<env>/waves.tsv | less -S
@@ -116,7 +119,7 @@ by hand before provisioning.
 ## 3. Name-check — Blacksmith's copy of the names
 
 ```bash
-bash migrate/migrate.sh name-check --fix --run runs/<env>
+bash migrate.sh name-check --fix --run runs/<env>
 ```
 
 **Why.** `cf rename-service` is invisible to Blacksmith; the tool writes the broker's copy of each
@@ -131,10 +134,10 @@ written over: look at it by hand.
 
 ```bash
 export BOSH_CMD="genesis @<env> b"
-bash migrate/free-ips.sh --network <services network> --cloud-config <cloud-config name> \
+bash free-ips.sh --network <services network> --cloud-config <cloud-config name> \
      --plan runs/<env>/waves.tsv --out runs/<env>/free-ips.txt
-time bash migrate/migrate.sh provision --waves 1-<last> --max-inflight <N> --run runs/<env>
-bash migrate/migrate.sh provision-status --run runs/<env>
+time bash migrate.sh provision --waves 1-<last> --max-inflight <N> --run runs/<env>
+bash migrate.sh provision-status --run runs/<env>
 ```
 
 **Why ahead.** A Valkey takes 5–10 minutes to build; on the day the window is spent rebinding,
@@ -144,7 +147,7 @@ same space, with the plan from `waves.tsv`. Redis and apps are not touched.
 **Why `--max-inflight`, always.** Blacksmith has an hourly cleanup that deletes any create whose
 BOSH task has not *started* yet (it mistakes "queued" for "gone"); CF still reports `succeeded`
 for a Valkey that never came — a *hollow* Valkey. The gate keeps the number of creates in
-progress below the director's free workers (and below Blacksmith's write pool, 16 on our brokers),
+progress below the director's free workers (and below Blacksmith's write pool, `max_connections` -- RUNBOOK §4),
 so no create ever queues. N = min(pool, free workers). Never restart the broker or the director
 while creates are in flight.
 
@@ -164,7 +167,7 @@ nothing is created twice.
 
 ```bash
 genesis @<env> b env
-bash migrate/migrate.sh provision-check --run runs/<env>
+bash migrate.sh provision-check --run runs/<env>
 ```
 
 **Why.** CF's word is the broker's word, and the broker says `succeeded` for an instance it has
@@ -182,8 +185,8 @@ step — it is a gate, not a courtesy. Run it every idle day and on the morning 
 ## 6. Preflight and dry-run — the gates
 
 ```bash
-bash migrate/migrate.sh preflight --wave 1 --run runs/<env>
-bash migrate/migrate.sh dry-run   --wave 1 --run runs/<env> > runs/<env>/dry-run-wave-1.txt
+bash migrate.sh preflight --wave 1 --run runs/<env>
+bash migrate.sh dry-run   --wave 1 --run runs/<env> > runs/<env>/dry-run-wave-1.txt
 ```
 
 **Why.** Everything that can be known before the first change is checked here: no lock or STOP
@@ -203,14 +206,14 @@ you have not understood.
 ```bash
 genesis @<env> b env > /dev/null                                            # fresh vault session, this terminal
 bash runs/<env>/safe-run.sh "safe get secret/<a redis guid of the wave>:instance_name"   # must print its name
-time bash migrate/migrate.sh apply --wave 1 --run runs/<env>                # or --waves A-B (a lane)
+time bash migrate.sh apply --wave 1 --run runs/<env>                # or --waves A-B (a lane)
 ```
 
 and in another terminal:
 
 ```bash
-watch -n 5 -c "bash migrate/migrate.sh status --run runs/<env>"             # totals, no names
-bash migrate/migrate.sh status --wave 1 --run runs/<env>                    # per service, per app
+watch -n 5 -c "bash migrate.sh status --run runs/<env>"             # totals, no names
+bash migrate.sh status --wave 1 --run runs/<env>                    # per service, per app
 ```
 
 **What happens, in order.** Preflight again → `Execute wave N now? type yes:` → **services
@@ -233,7 +236,7 @@ normal way to continue: done steps are skipped.
 fix. By hand, when a team asks for it:
 
 ```bash
-bash migrate/migrate.sh rollback --wave N --service <name or guid prefix> --reason "<why>" --run runs/<env>
+bash migrate.sh rollback --wave N --service <name or guid prefix> --reason "<why>" --run runs/<env>
 ```
 
 **Good:** every service `VERIFIED` in `status --wave N`, `TOTAL` line verified = connections.
@@ -242,8 +245,8 @@ bash migrate/migrate.sh rollback --wave N --service <name or guid prefix> --reas
 ## 8. After each lane
 
 ```bash
-bash migrate/migrate.sh name-sync --waves A-B --run runs/<env>   # until the footer says pending: 0
-bash migrate/migrate.sh status --run runs/<env>
+bash migrate.sh name-sync --waves A-B --run runs/<env>   # until the footer says pending: 0
+bash migrate.sh status --run runs/<env>
 cf env <an app>                                                   # a valkey binding, no redis
 ```
 
@@ -255,8 +258,8 @@ retired later.
 ## 9. Later — confirm, retire
 
 ```bash
-bash migrate/migrate.sh confirm --wave N --service <name> --by <team> --run runs/<env>   # starts the grace clock
-bash migrate/migrate.sh retire  --wave N --service <name> --run runs/<env>              # deletes the standby Redis
+bash migrate.sh confirm --wave N --service <name> --by <team> --run runs/<env>   # starts the grace clock
+bash migrate.sh retire  --wave N --service <name> --run runs/<env>              # deletes the standby Redis
 ```
 
 **Why a grace period.** Rollback needs the Redis. `retire` first counts the connections still on
@@ -274,7 +277,7 @@ twice. It is the only irreversible step in the whole path.
 | `provision-status` / `status` TOTAL lines, the `attention:` block (guids) | `status --wave N`, `status/failed.tsv`, the ledger |
 | `time` outputs, counts | `dry-run` output, `commands.log` |
 
-## Habits that kept the last foundations clean
+## Habits
 
 - `tmux` always; `genesis @<env> b env` at the start of every terminal that will run a tool.
 - Never pipe `genesis … b …` to `head`; redirect to a file.

@@ -1,27 +1,27 @@
 # Operator runbook — scan → plan → provision → provision-check → preflight → apply
 
+New to the migration? Start with [`TRAINING.md`](TRAINING.md) (each step and why, no options); this
+file is the full reference with every option and every FAIL → action table.
 
-New to the migration? Start with [`TRAINING.md`](TRAINING.md) (each step and why, no options); this file is the full reference. Presenter notes for the SBX demo: `DEMO-SBX.md`.
-The instructions for one foundation, from the discovery scan to the cutover. Every command is
-run on the bastion of that foundation, in `~/ocfp/migration-sim`, with `<env>` the genesis
-environment name (SBX: `sbx-us`, run dir `runs/sbx`). The values that differ per foundation
-(services network name, cloud-config name, the `--services` pattern) are written down once per
-foundation in `runs/<env>/README` by whoever runs it first; the reasons behind every step are
-in `DESIGN.md`.
+The instructions for one foundation, from the discovery scan to the cutover. Every command is run
+on the bastion of that foundation, in `~/redis-migrate` (this directory: `migrate.sh`, `free-ips.sh`,
+`example/safe-run.sh`, the three documents, `VERSION`), with `<env>` the genesis environment name.
+The scan lives beside it in `~/redis-scan`. The values that differ per foundation (services network
+name, cloud-config name, the `--services` pattern) are written down once per foundation in
+`runs/<env>/README` by whoever runs it first.
 
 Two files decide everything: **`runs/<env>/waves.tsv`** is the plan (what to migrate, in which
 wave) and **`runs/<env>/ledger.jsonl`** is the record (what happened). Every command reads the
 ledger before it does anything, so **every command can be re-run** — a re-run continues, it
 does not repeat.
 
-## The timeline (NP, decided 2026-10-21)
+## The order of work
 
 | when | step | section |
 |---|---|---|
-| Thursday + Friday, twice a day | discovery scan, merge | 2 |
-| Friday | `plan` from the freshest report, review, `name-check --fix`; on each Blacksmith VM `grep max_connections /var/vcap/jobs/blacksmith/config/blacksmith.conf` (16, else set + restart); `provision --max-inflight`, `provision-check` | 3, 4, 5 |
-| Saturday, Sunday morning | `provision-check` again (the Valkeys are still real) | 5 |
-| Sunday | `preflight`, `dry-run`, `apply` per lane; `status` in another terminal | 6, 7, 8 |
+| the days before | discovery scan and merge, twice a day; `plan` from the freshest report, review, `name-check --fix`; `provision --max-inflight`, `provision-check` | 2, 3, 4, 5 |
+| every idle day, and the morning of the window | `provision-check` again (the Valkeys are still real) | 5 |
+| the window | `preflight`, `dry-run`, `apply` per lane; `status` in another terminal | 6, 7, 8 |
 | after | `name-sync` to 0, hand checks, numbers; `confirm` / `retire` weeks later | 9 |
 
 ---
@@ -35,11 +35,11 @@ and `apply` run for hours.
 
 ```bash
 tmux new -s mig            # later: tmux attach -t mig
-cd ~/ocfp/migration-sim && git pull
+cd ~/redis-migrate && cat VERSION      # the build you are running; a newer build replaces the whole directory
 mkdir -p runs/<env>
 
 # name-sync: the tool writes Blacksmith's copy of each renamed instance's name through this wrapper
-cp -n migrate/example/safe-run.sh runs/<env>/safe-run.sh
+cp -n example/safe-run.sh runs/<env>/safe-run.sh
 printf 'SAFE_RUN="bash runs/<env>/safe-run.sh"\n' > runs/<env>/vault.conf
 BLACKSMITH_ENV=<env> bash runs/<env>/safe-run.sh "safe get secret/<any redis guid>:instance_name"   # must print that instance's name
 
@@ -52,10 +52,10 @@ export MIGRATE_OP=<name>
 
 If the first command answers `invalid option name set: pipefail` or `syntax error near unexpected
 token '$'{\r''`, the files arrived with Windows line endings (a copy through a Windows machine or a
-browser). Once: `sed -i 's/\r$//' migrate/*.sh migrate/example/*.sh migrate/test/*` — then
-`bash -n migrate/migrate.sh` prints nothing. Hand the bundle over as the tarball, not as single files.
+browser). Once: `sed -i 's/\r$//' *.sh example/*.sh` — then `bash -n migrate.sh` prints nothing. Hand the
+directory over as the tarball, not as single files.
 
-Rules for the genesis BOSH wrapper, learned in SBX: **run `genesis @<env> b env` once in the
+Rules for the genesis BOSH wrapper: **run `genesis @<env> b env` once in the
 terminal before `provision-check`** (it stores the vault session; the tool captures output and
 cannot answer the login prompt). **Never pipe `genesis … b …` output to `head`** — redirect to a
 file. Never `eval "$(genesis … --connect)"` in your own shell; `safe-run.sh` does that inside its
@@ -65,11 +65,11 @@ own process.
 
 ## 2. Scan — who uses which Redis
 
-In the discovery toolkit's directory (`~/ocfp/redis-consumer-discovery`), one output directory
+In the scan directory (`~/redis-scan`; its own reference is `USAGE.md` there), one output directory
 per scan day:
 
 ```bash
-cd ~/ocfp/redis-consumer-discovery
+cd ~/redis-scan
 D=./scan-$(date +%F-%H%M)
 bash redis-consumer-discovery.sh run        <env> --path $D     # live connections (Linux + Windows cells)
 bash redis-consumer-discovery.sh scan-apps  <env> --path $D     # bindings, env vars, manifests (the slow part)
@@ -77,7 +77,7 @@ bash redis-consumer-discovery.sh list-redis <env> --path $D
 bash redis-consumer-discovery.sh scan-ups   <env> --path $D     # user-provided services with copied credentials
 bash redis-consumer-discovery.sh merge      <env> --path $D     # -> $D/merged_report.csv
 bash owners.sh $D                                                # -> $D/merged_report_owners.csv (for the teams)
-cd ~/ocfp/migration-sim
+cd ~/redis-migrate
 ```
 
 `RCD_PAR=16` speeds `run` up; `RCD_RESUME=1` continues an interrupted one. To see what changed
@@ -86,7 +86,7 @@ between two scans: `bash compare-reports.sh <old>/merged_report.csv <new>/merged
 The tool plans from **`merged_report.csv`** (the owners file is for the teams). An app bound to a
 Redis **after** the last scan is not in the plan and is not migrated; it shows up later as drift
 and `retire` refuses while it is bound. That is why the last scan is as late as possible
-(Sunday morning before `plan` is allowed — `plan` is cheap).
+(the morning before `plan`, if the window allows — `plan` is cheap).
 
 What leaves the environment: nothing from the scan (every file has app and org names). The
 counts come from `plan-summary.md` in the next step.
@@ -96,21 +96,21 @@ counts come from `plan-summary.md` in the next step.
 ## 3. Plan — waves
 
 ```bash
-bash migrate/migrate.sh plan ~/ocfp/redis-consumer-discovery/<scan dir>/merged_report.csv \
+bash migrate.sh plan ~/redis-scan/<scan dir>/merged_report.csv \
      --run runs/<env> --services '<ERE of our service names>' --wave-size 10 --max-apps 40
 cat runs/<env>/plan-summary.md
 ```
 
 - `--services` keeps only the Redis whose **name** matches (the scan covers the whole
-  foundation; SBX: `'^(scla|sclb)-redis-'`). Excluded services are counted in the summary.
+  foundation; for example `'^(payments|orders)-redis-'`). Excluded services are counted in the summary.
 - `--wave-size` = services per wave, `--max-apps` = app restarts per wave;
   `--silent-max-apps 120` is the cap for waves made only of silent services (no live consumer).
 - An app and every service it is bound to land in the **same wave** (one restart per app).
 - `--isolate hazard,no-binding,windows` (any subset) puts the components that carry those flags
   into their own waves, **numbered last**, one class per wave. Use it when the waves run in one
-  window (NP Sunday): every other wave then carries none of the named classes (name all three for a run that waits for no team); the isolated waves
+  window: every other wave then carries none of the named classes (name all three for a run that waits for no team); the isolated waves
   run when the pinned refs are fixed (hazard), the hand re-points are done (no-binding), or the
-  Windows restart was drilled in SBX. A whole component moves with its flagged connection — the
+  Windows restart was rehearsed in a sandbox. A whole component moves with its flagged connection — the
   summary's "Isolated waves" table says how many services and apps that is.
 - Connections whose method is not `cf-bind` (hardcoded address, UPS) are flagged
   `no-binding:<method>` — the tool cannot rebind them; preflight, dry-run and apply list them as
@@ -125,12 +125,12 @@ its wave). The `wave` column can be edited by hand before `provision`.
 
 ### 3b. Blacksmith's copy of the names — `name-check --fix`
 
-Instances imported from the old broker (lab, 2026-10-22) have **no `instance_name`** in their
+Instances imported from an older broker have **no `instance_name`** in their
 Blacksmith Vault root: no name in the broker UI, and `apply`'s name-sync would refuse them.
 Once after `plan`, with the vault session fresh (`vault.conf` as in section 2):
 
 ```bash
-bash migrate/migrate.sh name-check --fix --run runs/<env>          # every wave; or --waves A-B
+bash migrate.sh name-check --fix --run runs/<env>          # every wave; or --waves A-B
 ```
 
 One `safe` call per wave (≈ 30 s), one more for the seeds. Per service: `in sync`, `UNSET` (root
@@ -152,30 +152,29 @@ a clean ledger keeps `status` readable.
 Before the first provision on a foundation: every non-BOSH address in the services subnets
 (Transit Gateway attachment, endpoints, ELB, RDS) must be in the cloud-config `reserved` list —
 `free-ips.sh` cannot see them, and a collision costs ~9 min of CPI retries per create
-(SBX 2026-10-20; knowledge `genesis-kits/ocfp-transit-gateway-ip-not-reserved.md`).
+(seen: a Transit Gateway attachment that BOSH did not know about).
 
 ```bash
 export BOSH_CMD="genesis @<env> b"
-bash migrate/free-ips.sh --network <services network> --cloud-config <cloud-config name> \
+bash free-ips.sh --network <services network> --cloud-config <cloud-config name> \
      --plan runs/<env>/waves.tsv --out runs/<env>/free-ips.txt       # free IPs vs Valkeys to create
-time bash migrate/migrate.sh provision --waves 1-<last> --max-inflight <N> --run runs/<env>
-bash migrate/migrate.sh provision-status --run runs/<env>            # ledger view: per wave staged / create-failed / not-provisioned
+time bash migrate.sh provision --waves 1-<last> --max-inflight <N> --run runs/<env>
+bash migrate.sh provision-status --run runs/<env>            # ledger view: per wave staged / create-failed / not-provisioned
 column -ts $'\t' runs/<env>/inventory.tsv | less -S                   # the client's review list (names inside)
 ```
 
 **`--max-inflight <N>` — always, and N = the director's free workers.** Blacksmith deletes the index line
 of any create whose deploy task is still *queued* when its hourly sweep ticks; CF then reports
-`succeeded` for a Valkey that never came (a "hollow" — ext 2026-10-25, 7 of them; see
-`knowledge/blacksmith/hollow-valkey-orphan-sweep.md`). A task that has a worker is listed within
+`succeeded` for a Valkey that never came (a "hollow" Valkey). A task that has a worker is listed within
 seconds, so the rule is "never more creates alive than workers": the next create is issued only when
 fewer than N Valkey creates are still `in progress` in CF — this run's, a killed run's, anyone's. N must also fit
 **Blacksmith's own write pool** — every create takes one of `bosh.max_connections` slots (default **4**) and a
-create waiting for a slot is exposed to the sweep exactly like a queued task (int 2026-10-25: 13 hollow at
-N=10 with the default pool; 0 at pool 16 / N=15). So: `--max-inflight` ≤ `max_connections` ≤ the director's
+create waiting for a slot is exposed to the sweep exactly like a queued task (seen: 13 hollow at N=10 with
+the default pool; 0 at pool 16 / N=15). So: `--max-inflight` ≤ `max_connections` ≤ the director's
 free workers. The pool key is not in the release template — set it by hand on the Blacksmith VM
 (`max_connections: 16` under `bosh:` in `/var/vcap/jobs/blacksmith/config/blacksmith.conf`, then `monit
-restart blacksmith` with nothing in flight) and **re-check it on the Friday**: a Blacksmith deploy resets it
-to 4. N = min(pool, workers minus other load): 20 workers idle, pool 16 → 15; 8 batch jobs running → 10.
+restart blacksmith` with nothing in flight) and **re-check it the day before the window**: a Blacksmith deploy
+resets it to 4. N = min(pool, workers minus other load): 20 workers idle, pool 16 → 15; 8 batch jobs running → 10.
 One `provision` per director at a time. No broker or director restart while
 creates are in flight (a broker restart moves the tick; a director restart kills queued tasks). The
 per-wave line says how often the gate waited; "not issued … (--max-inflight N)" lines mean the count
@@ -204,13 +203,13 @@ Paste out: the `time`, the `TOTAL` line of `provision-status`, the counts line a
 
 ```bash
 genesis @<env> b env                                       # stores the vault session for this terminal
-bash migrate/migrate.sh provision-check --run runs/<env>  # all waves; --waves A-B or --wave N for a part
+bash migrate.sh provision-check --run runs/<env>  # all waves; --waves A-B or --wave N for a part
 ```
 
 Read-only. For every service of the plan it reads the Redis and its Valkey back from CF (same
 space, same plan name, create succeeded, right name) **and** reads `bosh deployments` once: a
 Valkey CF calls "succeeded" without a BOSH deployment is **HOLLOW** — Blacksmith has lost it, a
-bind would fail "deployment not found" (SBX wave 6, 2026-10-20). The verdict line is the last
+bind would fail "deployment not found". The verdict line is the last
 line and the one to paste out:
 
 ```
@@ -235,8 +234,8 @@ Three rules that make this step mandatory, not optional:
 2. A run for `--wave N` **replaces only wave N's lines** in `runs/<env>/provision-check.tsv`;
    the other waves keep theirs.
 3. The check is cheap (one BOSH listing, two CF reads per service) — run it on each idle day and
-   on the Sunday morning. A Valkey that disappears between Friday and Sunday is found here, not
-   at `apply`.
+   on the morning of the window. A Valkey that disappears between provisioning and the window is
+   found here, not at `apply`.
 
 The TSV has names inside and stays in the env; the verdict line has none.
 
@@ -245,8 +244,8 @@ The TSV has names inside and stays in the env; the verdict line has none.
 ## 6. Preflight — the gates, read by eye once per lane
 
 ```bash
-bash migrate/migrate.sh preflight --wave 1 --run runs/<env>
-bash migrate/migrate.sh dry-run   --wave 1 --run runs/<env> > runs/<env>/dry-run-wave-1.txt   # every API call, rollback row after each
+bash migrate.sh preflight --wave 1 --run runs/<env>
+bash migrate.sh dry-run   --wave 1 --run runs/<env> > runs/<env>/dry-run-wave-1.txt   # every API call, rollback row after each
 ```
 
 `PASS` / `WARN` / `FAIL` lines, then the **blast radius** (services, Valkeys still to create,
@@ -285,8 +284,8 @@ pre-wave check and its fix. Add the row the day a seventh appears.
 
 First, in each lane's window, renew the vault session and prove the name-sync wrapper works —
 genesis's session from the day before has expired by now, and the wrapper cannot ask for a login
-while the tool captures its output (SBX 2026-10-22: all 40 name-syncs of a pass failed that way,
-the cutover itself unaffected):
+while the tool captures its output (seen once: every name-sync of a pass failed that way, the
+cutover itself unaffected):
 
 ```bash
 genesis @<env> b env > /dev/null
@@ -295,7 +294,7 @@ bash runs/<env>/safe-run.sh "safe get secret/<a redis guid of the wave>:instance
 
 ```bash
 # lane A                                                        # lane B (another terminal)
-time bash migrate/migrate.sh apply --waves 1-3 --run runs/<env>  time bash migrate/migrate.sh apply --waves 4-6 --run runs/<env>
+time bash migrate.sh apply --waves 1-3 --run runs/<env>  time bash migrate.sh apply --waves 4-6 --run runs/<env>
 ```
 
 Each wave: preflight → `Execute wave N now? type yes:` → the **services phase** (Redis renamed
@@ -308,8 +307,8 @@ wave goes on; **three failures in a row stop the wave** and the lane.
 Watch from a third terminal — totals only on the first screen, names only with `--wave N`:
 
 ```bash
-watch -n 5 -c "bash migrate/migrate.sh status --run runs/<env>"
-bash migrate/migrate.sh status --wave 1 --run runs/<env>
+watch -n 5 -c "bash migrate.sh status --run runs/<env>"
+bash migrate.sh status --wave 1 --run runs/<env>
 ```
 
 Stopping: `touch runs/<env>/STOP` halts every lane at its next step boundary (issued creates
@@ -322,7 +321,7 @@ recorded) but slower.
 Day-of creates: a service without a staged Valkey is created inside `apply`. **If that wave stops
 and is resumed, the resumed `apply` fails preflight for those services** (no provision-check line
 newer than the create): run `provision-check --wave N`, then `apply --wave N` again. BOSH access
-is therefore needed on the Sunday too.
+is therefore needed on the day of the window too.
 
 Re-running `apply --wave N` after anything (stop, rollback, fix) is the normal way to continue:
 done steps are skipped, undone ones redone, one app at a time.
@@ -342,27 +341,27 @@ done steps are skipped, undone ones redone, one app at a time.
 ### Rolling back by hand
 
 ```bash
-bash migrate/migrate.sh rollback --wave N --service <name>           --reason "<why>" --run runs/<env>
-bash migrate/migrate.sh rollback --wave N --service <name> --app <app> --reason "<why>" --run runs/<env>   # one app
+bash migrate.sh rollback --wave N --service <name>           --reason "<why>" --run runs/<env>
+bash migrate.sh rollback --wave N --service <name> --app <app> --reason "<why>" --run runs/<env>   # one app
 ```
 
 `--service` takes a name **or a guid prefix** (`--service 9099605a`). A name is unique per space, not per
 wave: when two spaces hold a service of the same name (a shared instance's consumers, or just a common
 name), the name matches both and every command refuses with the two prefixes to choose from — use the
-prefix. (Before 2026-10-25 `apply`/`provision` took both services silently; ext did exactly that.)
+prefix.
 
 Names go back first (Valkey → `-valkey-staged`, Redis → `<name>`), then every app of the service
 is rebound to the Redis, unbound from the Valkey and restarted. Ctrl-C is ignored for the whole
 service rollback. Several services of one app: roll back in chain order away from the broken one,
-then run the first one once more (SBX 2026-10-20). `--yes` skips the prompt.
+then run the first one once more. `--yes` skips the prompt.
 
 ---
 
 ## 8. After each lane
 
 ```bash
-bash migrate/migrate.sh status --run runs/<env>                  # TOTAL line, attention block
-bash migrate/migrate.sh name-sync --waves 1-6 --run runs/<env>   # until the footer says pending: 0
+bash migrate.sh status --run runs/<env>                  # TOTAL line, attention block
+bash migrate.sh name-sync --waves 1-6 --run runs/<env>   # until the footer says pending: 0
 ```
 
 Hand check a few apps (`cf env <app>` shows a `valkey` binding and no `redis`; the app's own
@@ -377,7 +376,7 @@ Paste out per lane: the `time`, the `TOTAL` line of `status`, the `attention:` b
 (guids, no names), and the numbers lines below (none has a name in it):
 
 ```bash
-bash migrate/migrate.sh status --run runs/<env> > runs/<env>/summary.txt
+bash migrate.sh status --run runs/<env> > runs/<env>/summary.txt
 jq -r 'select(.step=="create-valkey" and .outcome=="ok") | .ms' runs/<env>/ledger.jsonl | sort -n | awk '{a[NR]=$1} END {print "create ms: min", a[1], "median", a[int(NR/2)+1], "max", a[NR]}'
 jq -r 'select(.step=="verify" and .outcome=="ok") | .ms' runs/<env>/ledger.jsonl | wc -l          # apps verified
 jq -r 'select(.step=="name-sync") | .ms' runs/<env>/ledger.jsonl | sort -n | tail -1              # slowest name-sync, ms

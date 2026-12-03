@@ -532,13 +532,13 @@ cmd_preflight(){
     local fn fts fep age since
     fn=$(sed -n 's/^free_ips=\([0-9][0-9]*\) .*/\1/p' "$RUN/free-ips.txt"); fts=$(sed -n 's/.* ts=\([0-9T:Z-]*\).*/\1/p' "$RUN/free-ips.txt")
     fep=$(date -u -d "$fts" +%s 2>/dev/null || date -u -j -f %Y-%m-%dT%H:%M:%SZ "$fts" +%s 2>/dev/null || true)
-    if [ -z "$fn" ] || [ -z "$fts" ] || [ -z "$fep" ]; then fail "free-ips.txt is unreadable ($(head -c 80 "$RUN/free-ips.txt")) -- re-run migrate/free-ips.sh or pass --free-ips"
+    if [ -z "$fn" ] || [ -z "$fts" ] || [ -z "$fep" ]; then fail "free-ips.txt is unreadable ($(head -c 80 "$RUN/free-ips.txt")) -- re-run free-ips.sh or pass --free-ips"
     else
       age=$(( ( $(date +%s) - fep ) / 3600 ))
       # Valkeys created since the snapshot took IPs out of that number
       since=$(ledger_lines | jq -r --arg t "$fts" 'select(.step=="create-valkey" and .outcome=="ok" and .app=="" and .ts > $t) | .service' | sort -u | wc -l | tr -d ' ')
       FREE_IPS=$(( fn - since )); fsrc=" (free-ips.txt ${age}h old: $fn, minus $since created since)"
-      [ "$age" -ge 24 ] && warn "free-ips.txt is ${age}h old -- re-run migrate/free-ips.sh (the network is shared with CF growth)"
+      [ "$age" -ge 24 ] && warn "free-ips.txt is ${age}h old -- re-run free-ips.sh (the network is shared with CF growth)"
     fi
   fi
   [ -n "${FREE_IPS:-}" ] && { [ "$FREE_IPS" -ge "$nsvc" ] && ok "IP headroom: $FREE_IPS free >= $nsvc needed$fsrc" || fail "IP headroom: $FREE_IPS free < $nsvc needed$fsrc"; } || warn "IP headroom not checked (pass --free-ips N from the blacksmith pool / cloud-config)"
@@ -1268,7 +1268,7 @@ namecheck_last(){ [ -s "$LEDGER" ] || return 0   # namecheck_last <svc guid> -> 
 cmd_namecheck(){
   [ -s "$PLAN" ] || { echo "no $PLAN"; exit 1; }
   local list; list=$(wave_list); [ -n "$list" ] || list=$(awk -F'\t' 'NR>1 {print $1}' "$PLAN" | sort -un | paste -sd' ' -)
-  local sr; sr=$(safe_run_cmd) || { echo "!! no SAFE_RUN in $RUN/vault.conf -- name-check needs the broker's Vault (see RUNBOOK §2)"; exit 1; }
+  local sr; sr=$(safe_run_cmd) || { echo "!! no SAFE_RUN in $RUN/vault.conf -- name-check needs the broker's Vault (see RUNBOOK §1)"; exit 1; }
   local w sg name cmd out t0 ms kind text tot=0 tins=0 tuns=0 tseed=0 tmis=0 tabs=0 tnone=0 bad=0
   for w in $list; do WAVE="$w"
     local rows; rows=$(wave_rows "$w" | awk -F'\t' '!seen[$4]++ {print $4"\t"$3}'); [ -n "$rows" ] || { echo "wave $w: no rows in $PLAN"; bad=1; continue; }
