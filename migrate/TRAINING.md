@@ -114,7 +114,8 @@ purpose. **Review by eye:** `waves.tsv` — a wave that spans many orgs needs a 
 by hand before provisioning.
 
 **Only some spaces.** `--spaces spaces.txt`, a file with the space names (`dev, test` or one per
-line; `org/space` when the name exists in several orgs). A component is planned only when every service
+line; `org/space` when the name exists in several orgs; `~dev` for every space whose name contains
+`dev`, any case, any position). A component is planned only when every service
 and app in it is in a listed space; one that reaches outside is held back, listed in `held-back.tsv`,
 counted in the summary. Nothing is split and nothing outside the list is touched.
 

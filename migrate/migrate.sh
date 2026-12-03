@@ -43,8 +43,15 @@ wave0_guard(){ case " $1 " in *" 0 "*) echo "!! wave 0 holds the previous phase'
 # is bound to travel together => one restart per app), packed largest-first, max N services per
 # wave (a component larger than N gets its own wave). Services keyed by GUID (DESIGN 1a).
 # shared by both awk passes of plan: the --spaces list (one token per line: 'space' or 'org/space') and the scope test
-AWK_SCOPE='function load_scope(f,  line){ nsp=0; if (f=="") return; while ((getline line < f) > 0) { if (line=="") continue; nsp++; if (index(line,"/")) sp_os[line]=1; else sp_s[line]=1 } close(f) }
-    function inscope(o,s){ if ((o "/" s) in sp_os) { spused[o "/" s]=1; return 1 } if (s in sp_s) { spused[s]=1; return 1 } return 0 }
+# a token is "space" (exact, any org), "org/space" (exact), "~ERE" (every space whose lower-cased name matches the
+# lower-cased ERE, any org -- "~dev" = any space with dev in its name) or "org/~ERE" (the same inside one org)
+AWK_SCOPE='function load_scope(f,  line, i){ nsp=0; if (f=="") return; while ((getline line < f) > 0) { if (line=="") continue; nsp++
+      i=index(line,"/"); if (i && substr(line,i+1,1)=="~") { sp_ore[line]=substr(line,1,i-1); sp_orx[line]=tolower(substr(line,i+2)) }
+      else if (substr(line,1,1)=="~") sp_re[line]=tolower(substr(line,2)); else if (i) sp_os[line]=1; else sp_s[line]=1 } close(f) }
+    function inscope(o,s,  t,ls){ if ((o "/" s) in sp_os) { spused[o "/" s]=1; return 1 } if (s in sp_s) { spused[s]=1; return 1 }
+      ls=tolower(s); for (t in sp_re) if (ls ~ sp_re[t]) { spused[t]=1; return 1 }
+      for (t in sp_ore) if (o==sp_ore[t] && ls ~ sp_orx[t]) { spused[t]=1; return 1 }
+      return 0 }
 '
 cmd_plan(){
   local rep="$1"; [ -s "$rep" ] || { echo "usage: migrate.sh plan <report.csv> [--run dir] [--services ERE] [--spaces FILE] [--done OLD-RUN-DIR] [--wave-size N] [--max-apps N] [--isolate hazard,no-binding,windows]"; exit 1; }
@@ -71,7 +78,12 @@ cmd_plan(){
     spl="$RUN/.spaces.lst"
     tr -d '\r' < "$SPACES_FILE" | sed 's/#.*//' | tr ',' '\n' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | grep . | LC_ALL=C sort -u > "$spl"
     [ -s "$spl" ] || { echo "!! --spaces: $SPACES_FILE has no space names (comma- or newline-separated; 'space' or 'org/space'; # comments) -- nothing written"; rm -f "$spl"; exit 1; }
-    if grep -q '/.*/' "$spl"; then echo "!! --spaces: a token has two slashes -- 'space' or 'org/space' only: $(grep '/.*/' "$spl" | head -3 | paste -sd' ' -) -- nothing written"; rm -f "$spl"; exit 1; fi
+    if grep -q '/.*/' "$spl"; then echo "!! --spaces: a token has two slashes -- 'space', 'org/space', '~ERE' or 'org/~ERE' only: $(grep '/.*/' "$spl" | head -3 | paste -sd' ' -) -- nothing written"; rm -f "$spl"; exit 1; fi
+    local tok re   # every ~ERE must compile in awk (the bastion's mawk and this awk alike) before anything is written
+    while read -r tok; do re="${tok#*~}"; [ "$re" != "$tok" ] || continue
+      [ -n "$re" ] || { echo "!! --spaces: '$tok' has no pattern after ~ -- nothing written"; rm -f "$spl"; exit 1; }
+      printf 'x\n' | awk -v re="$(printf '%s' "$re" | tr 'A-Z' 'a-z')" '$0 ~ re {exit 0} {exit 0}' 2>/dev/null || { echo "!! --spaces: '$tok' is not a valid pattern (ERE) -- nothing written"; rm -f "$spl"; exit 1; }
+    done < <(grep '~' "$spl")
   fi
   # --done OLD (2026-12-02): the previous phase's run directory. Every service its ledger touched is classified here:
   #   done = renamed both ways (not undone) and every bound pair's last event is verify ok (confirmed / retired included);
@@ -266,6 +278,7 @@ cmd_plan(){
       if (spl!="") {   # --spaces: what the list selected, what it held back, what it left out -- counts only
         nmatched=0; for (t in spused) nmatched++; nunm=0; unm=""
         for (t in sp_os) if (!(t in spused)) { nunm++; unm=unm " " t }; for (t in sp_s) if (!(t in spused)) { nunm++; unm=unm " " t }
+        for (t in sp_re) if (!(t in spused)) { nunm++; unm=unm " " t }; for (t in sp_ore) if (!(t in spused)) { nunm++; unm=unm " " t }
         printf "\n## Scope (--spaces: %d token(s), %d matched a space of the report, %d matched nothing)\n\n| part | components | services | apps |\n|---|---|---|---|\n", nsp, nmatched, nunm > h
         printf "| planned (every member in a listed space) | %d | %d | %d |\n", nc, nsvc, napp > h
         printf "| held back: shared with an unlisted space (a component is never split) | %d | %d | %d |\n", hcomp["shared"]+0, hsvc["shared"]+0, happ["shared"]+0 > h

@@ -106,7 +106,10 @@ cat runs/<env>/plan-summary.md
   `no-binding:<method>` — the tool cannot rebind them; preflight, dry-run and apply list them as
   **team action**.
 - `--spaces <file>` keeps only the spaces listed in the file: names separated by commas or newlines,
-  `#` comments allowed, a name is either `space` (that space in every org) or `org/space`. The decision
+  `#` comments allowed, a name is either `space` (that space in every org) or `org/space`. A token
+  `~dev` is a pattern: every space whose name contains `dev`, any case, any position, in any org;
+  `org/~dev` the same inside one org (the pattern is an ERE, matched against the lower-cased name).
+  The file `~dev` alone selects every dev space of the foundation; the rest is a later phase. The decision
   is taken per component, never per row: a component is planned only when **every** service and app in
   it sits in a listed space. A component with one foot outside is **held back** (the warning: a Redis of
   a listed space with a consumer elsewhere, or the reverse), one entirely outside is out of scope.

@@ -135,6 +135,22 @@ splan s6 --spaces "$W/does-not-exist.txt"
 check "S6 a missing list file is refused" "[ $(cat $W/s6/rc) = 1 ] && grep -q 'missing or empty' $W/s6/plan.log"
 bash "$M" status --run "$W/s1" --spaces "$W/sp-dev.txt" > "$W/s7.log" 2>&1; rc=$?
 check "S7 --spaces on another subcommand is refused" "[ $rc = 1 ] && grep -q 'plan options' $W/s7.log"
+echo "== S8: pattern tokens ~ERE (any org, case-insensitive, contains) and org/~ERE"
+SREP="$W/pattern.csv"; cp "$F" "$SREP"
+for x in "svc-a:Dev-Team:sim:a1:00000071" "svc-b:PRODdev:other:b1:00000072" "svc-c:qa:other:c1:00000073"; do IFS=: read -r sv sp og ap gg <<< "$x"
+  echo "app-$ap,$sp,$og,0000$ap-0000-4000-8000-0000000000$ap,cf-bind,,,$sv,$sp,$og,redis-cache-small-$gg-0000-4000-8000-000000000$gg,$gg-0000-4000-8000-000000000$gg,linux,yes,yes,both" >> "$SREP"; done
+printf '~dev\n' > "$W/sp-re.txt"; splan s8 --spaces "$W/sp-re.txt"
+check "S8a '~dev': Dev-Team and PRODdev are in (any case, any position), qa is out, the fixture's dev spaces in; 1 token matched" \
+  "[ $(cat $W/s8/rc) = 0 ] && grep -q 'svc-a' $W/s8/waves.tsv && grep -q 'svc-b' $W/s8/waves.tsv && ! grep -q 'svc-c' $W/s8/waves.tsv && [ $(held $W/s8 outside) = 1 ] && grep -q '^| services | 8 |$' $W/s8/plan-summary.md && grep -q '^plan: --spaces: 1 token(s) (1 matched, 0 matched nothing)' $W/s8/plan.log"
+printf 'sim/~dev, ~zzz\n' > "$W/sp-ore.txt"; splan s9 --spaces "$W/sp-ore.txt"
+check "S9 'sim/~dev': only the sim org's dev-named spaces are in (svc-a + sim/dev), PRODdev of org other and oaisys/dev out; '~zzz' reported as matching nothing" \
+  "[ $(cat $W/s9/rc) = 0 ] && grep -q 'svc-a' $W/s9/waves.tsv && ! grep -q 'svc-b' $W/s9/waves.tsv && ! grep -q 'serviceshealthcheck-redis' $W/s9/waves.tsv && [ $(held $W/s9 outside) = 4 ] && grep -q 'matched nothing: ~zzz)' $W/s9/plan.log"
+printf '~[\n' > "$W/sp-badre.txt"; splan s10 --spaces "$W/sp-badre.txt"
+check "S10 an invalid pattern is refused, nothing written" "[ $(cat $W/s10/rc) = 1 ] && grep -q 'not a valid pattern' $W/s10/plan.log && [ ! -e $W/s10/waves.tsv ]"
+printf 'other/~\n' > "$W/sp-emptyre.txt"; splan s11 --spaces "$W/sp-emptyre.txt"
+check "S11 an empty pattern is refused" "[ $(cat $W/s11/rc) = 1 ] && grep -q 'no pattern after' $W/s11/plan.log"
+unset SREP
+
 echo "== DS: --done and --spaces together: wave 0 rows carry scope:in / scope:out"
 NEW2="$W/new2"; rm -rf "$NEW2"; mkdir -p "$NEW2"; printf 'acme/dev\n' > "$W/sp-acme.txt"
 bash "$M" plan "$REP" --run "$NEW2" --done "$OLD" --spaces "$W/sp-acme.txt" > "$NEW2/plan.log" 2>&1; rc=$?
