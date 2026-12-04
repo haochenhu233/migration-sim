@@ -1,0 +1,5 @@
+# every file is checked out with LF, whatever core.autocrlf says: the scripts run on a Linux bastion
+* text=auto eol=lf
+*.ps1 text eol=crlf
+*.png binary
+*.tgz binary
