@@ -35,10 +35,11 @@ evening before (steps D1–D4 below), start the session at `provision-check`.
 ## The day before (30 min)
 
 ```bash
-# on your laptop: build both bundles from the committed state and copy them over
-bash ~/work/genesis-community/redis-to-valkey-migration/redis-consumer-discovery/make-bundle.sh
-bash ~/work/genesis-community/redis-to-valkey-migration/migration-sim/scripts/make-bundle.sh
-scp ~/work/genesis-community/redis-to-valkey-migration/bundles/redis-{scan,migrate}.tgz <bastion>:~/
+# wherever the two repos are checked out (laptop or VDI): build both bundles from the committed state into ./bundles, copy them over
+cd <a work directory>
+bash <path to redis-consumer-discovery>/make-bundle.sh
+bash <path to migration-sim>/scripts/make-bundle.sh
+scp bundles/redis-{scan,migrate}.tgz <bastion>:~/
 
 # on the bastion
 cd ~ && rm -rf redis-scan redis-migrate && tar xzf redis-scan.tgz && tar xzf redis-migrate.tgz && cat redis-migrate/VERSION redis-scan/VERSION
