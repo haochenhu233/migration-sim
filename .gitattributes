@@ -1,5 +1,5 @@
-# every file is checked out with LF, whatever core.autocrlf says: the scripts run on a Linux bastion
+# every file is checked out with LF, whatever core.autocrlf says: the scripts run on a Linux bastion and the
+# PowerShell worker is copied to Windows cells as is (PowerShell reads LF); the bundle builders refuse CRLF
 * text=auto eol=lf
-*.ps1 text eol=crlf
 *.png binary
 *.tgz binary
