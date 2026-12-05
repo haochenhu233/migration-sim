@@ -86,8 +86,10 @@ Names that only configure (`REDIS_CACHE_TTL`, `REDIS_PORT` …) are listed in `e
 beside the scan script and do not count; `scan-apps` prints the list it used.
 
 **Good:** `merge` ends without `!!` lines; `scan-apps` says `env-exempt: N name(s) …`.
-**Not good:** `environment UNREADABLE` — the `cf` user cannot read env vars; the static-ref part
-of the report is incomplete and `merge` says so. Log in with an admin and run `scan-apps` again.
+**Not good:** `environment UNREADABLE for N of M app(s)`. A few of thousands: the API timed out on
+them; `scan-apps … --retry-errors` redoes only those (a minute, not the whole step). All of them: the
+`cf` user cannot read env vars; log in with an admin and run `scan-apps` again. Until then the
+static-ref part of the report is incomplete and `merge` says so.
 
 **Leaves the env:** nothing. Every file has app and org names.
 
