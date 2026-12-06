@@ -387,15 +387,23 @@ to `runs/<env>/survey/wave-N-<app guid8>.log`, and the service's other apps are 
 restarted and verified, each with its own verdict. The service rolls back, names first, exactly as
 today, as soon as its last app of the wave has been tried, or at once after `--survey-max` failed
 apps (default 3; three logs show the pattern, and if the Valkey itself is the problem the cap
-limits the loss), or when the wave halts or stops. The rollback's cause lists every failed app
-with its log file, and `status --wave N` shows it in the `attention:` block. Bind and unbind
-failures still roll back at once; datastore services are never surveyed (their siblings would
-write to the Valkey for longer and the rollback discards it); surveyed failures do not count
-toward the three-in-a-row stop.
+limits the loss), or when the wave halts or stops. The rollback's cause reads `survey: K of N
+bound apps in the plan failed: <app> (restart, log survey/wave-N-<guid8>.log (120 lines)), …`
+— N is the service's apps the tool restarts (team-action apps excluded), apps not tried this run
+included — and `status --wave N` shows it in the `attention:` block. The log file is the latest
+run's: a second `--survey` pass of the same wave overwrites it. Bind and unbind failures still
+roll back at once; datastore services are never surveyed (their siblings would write to the
+Valkey for longer and the rollback discards it), and their failures count toward the
+three-in-a-row stop as today; surveyed failures do not.
 
 The price: a failed app stays down until its service rolls back, a few minutes per sibling
-(a sibling that also fails costs the full restart wait). Not for production. The survey logs stay
-in the run directory; nothing in them is pasted out of the environment.
+(a sibling that also fails costs the full restart wait). A process kill between a surveyed
+failure and that deferred rollback leaves the service with its names swapped for minutes rather
+than seconds; the next `apply --wave N` resumes it exactly as after a kill between a restart
+failure and today's rollback. Not for production. The survey logs stay in the run directory;
+nothing in them is pasted out of the environment. The log read (log-cache by app guid) has not
+run against a live foundation yet: on the first dev use, open one saved file and check it holds
+the app's crash lines before trusting the next ones.
 
 ### What the dashboard phases mean
 

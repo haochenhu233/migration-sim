@@ -1709,7 +1709,8 @@ apply_services(){
 #   still bound, restarted and verified, each with its own verdict; the service rolls back (rollback_service, names first)
 #   once its last app of the wave has been tried, at once after --survey-max failed apps (default 3), or when the wave
 #   halts/stops (survey_flush: nothing pending may outlive the run, its names are swapped). No new ledger event: the
-#   deferred rollback is an ordinary 'rollback' line whose cause starts "survey: K of N apps failed: ..." -- never "; "
+#   deferred rollback is an ordinary 'rollback' line whose cause starts "survey: K of N bound apps in the plan failed: ..." (N = the
+#   service's apps the tool restarts, team-action apps excluded, apps not tried this run included) -- never "; "
 #   inside it (every reader splits the note on "; " and reads the last segment). Datastore services are never surveyed:
 #   their siblings would write to the Valkey for longer and the rollback discards those writes. Surveyed failures do not
 #   count toward the circuit breaker (three siblings with the same library must not stop the wave); bind/unbind failures
@@ -1733,20 +1734,24 @@ survey_logs(){ # survey_logs <app guid> <out file> -> "ok N lines" | "ERR <why>"
     [ "$rc" = 60 ] && { rc=0; curl -sSk --max-time 20 -H "Authorization: $tok" "$url" > "$tmp.json" 2> "$tmp.err" || rc=$?; }   # the cf login of these bastions skips TLS verification too
     if [ "$rc" = 0 ]; then
       if jq -e '.envelopes' "$tmp.json" > /dev/null 2>&1; then   # newest first from the API; printed oldest first, payloads are base64
-        jq -r '.envelopes.batch[]? | select(.log != null) | "\(.timestamp|tonumber/1e9|floor|todate) [\(.tags.source_type // "-")/\(.instance_id // "-")] \(.log.type // "-") \(.log.payload // "")"' "$tmp.json" 2>/dev/null | sort \
-          | while IFS=' ' read -r ts src typ pl; do printf '%s %s %s %s\n' "$ts" "$src" "$typ" "$(printf '%s' "$pl" | base64 --decode 2>/dev/null | tr -d '\r')"; done > "$tmp" 2> "$tmp.err" || rc=$?
+        # the raw ns timestamp leads each line as the sort key (todate is per second: sorting on it alone scrambled a stack
+        # trace alphabetically within one second -- review 2026-12-06), stable numeric sort, then cut off
+        jq -r '.envelopes.batch[]? | select(.log != null) | "\(.timestamp) \(.timestamp|tonumber/1e9|floor|todate) [\(.tags.source_type // "-")/\(.instance_id // "-")] \(.log.type // "-") \(.log.payload // "")"' "$tmp.json" 2>> "$tmp.err" | sort -n -s -k1,1 \
+          | while IFS=' ' read -r _ ts src typ pl; do printf '%s %s %s %s\n' "$ts" "$src" "$typ" "$(printf '%s' "$pl" | base64 --decode 2>/dev/null | tr -d '\r')"; done > "$tmp" 2>> "$tmp.err" || rc=$?
       else rc=1; printf 'log-cache answered: %s\n' "$(head -c 160 "$tmp.json" | tr -d '\n')" > "$tmp.err"; fi
     fi
     rm -f "$tmp.json"
   fi
-  if [ "$rc" != 0 ]; then echo "ERR $(tr -d '\n' < "$tmp.err" 2>/dev/null | sed 's/; /, /g' | tail -c 160)"; rm -f "$tmp" "$tmp.err"; return 1; fi
-  local n; n=$(wc -l < "$tmp" | tr -d ' '); mv "$tmp" "$out"; rm -f "$tmp.err"; echo "ok $n lines"
+  if [ "$rc" != 0 ]; then echo "ERR $(tr -d '\n' < "$tmp.err" 2>/dev/null | tail -c 160)"; rm -f "$tmp" "$tmp.err"; return 1; fi
+  local n; n=$(wc -l < "$tmp" | tr -d ' ')
+  [ "$n" != 0 ] || { echo "ERR log-cache has no lines for this app (nothing retained, or no access to its logs)"; rm -f "$tmp" "$tmp.err"; return 1; }   # an empty file would pass for a capture
+  mv "$tmp" "$out"; rm -f "$tmp.err"; echo "ok $n lines"
 }
 survey_rollback(){ # survey_rollback <sg> [why]: the deferred rollback of a surveyed service, then SKIP it (its later apps are left on the redis)
   local sg="$1" name k n; name=$(printf '%s\n' "$ROWS" | awk -F'\t' -v s="$sg" '$4==s {print $3; exit}')
   k="${SURVEY_CNT[$sg]:-0}"; n=$(svc_napps "$sg")
-  say "!! SURVEY $name ($(printf '%s' "$sg" | cut -c1-8)): $k of $n apps failed -- ${2:-its last app of the wave has been tried}; rolling it back now"
-  rollback_service "$sg" "$name" "${VK[$sg]:-}" "survey: $k of $n apps failed: ${SURVEY_FAIL[$sg]:-}"
+  say "!! SURVEY $name ($(printf '%s' "$sg" | cut -c1-8)): $k of $n bound apps in the plan failed -- ${2:-its last app of the wave has been tried}; rolling it back now"
+  rollback_service "$sg" "$name" "${VK[$sg]:-}" "survey: $k of $n bound apps in the plan failed: ${SURVEY_FAIL[$sg]:-}"
   [ -n "${SKIP[$sg]:-}" ] || SKIP[$sg]=1; unset "SURVEY_FAIL[$sg]"
 }
 survey_pending(){ # survey_pending <sg> -> 0 when the service still awaits its survey rollback; a service rolled back meanwhile by a bind/unbind failure is forgotten (its surveyed lines stay in the ledger)
@@ -1761,16 +1766,18 @@ survey_flush(){ # survey_flush [why]: the wave ends, halts or stops -- nothing p
   [ -n "$SURVEY" ] || return 0; local sg
   for sg in "${!SURVEY_FAIL[@]}"; do survey_pending "$sg" || continue; survey_rollback "$sg" "${1:-the wave ends}"; done; return 0
 }
-survey_fail(){ # survey_fail <app guid> <app> <restart|verify> <error>: the survey's answer to a failed app (reads svc_ok2 and svcs of apply_apps)
-  local ag="$1" app="$2" kind="$3" err="$4" sg name lref r cap="${SURVEY_MAX:-3}" f="survey/wave-$WAVE-$(printf '%s' "$ag" | cut -c1-8).log"
-  r=$(survey_logs "$ag" "$RUN/$f")
+survey_fail(){ # survey_fail <app guid> <app> <restart|verify> <error>: the survey's answer to a failed app (reads svc_ok2 and svcs of apply_apps).
+  #   Returns 1 when a service of the app took the immediate path (datastore): the caller then counts it toward the breaker as today.
+  local ag="$1" app="$2" kind="$3" err="$4" sg name lref r imm="" cap="${SURVEY_MAX:-3}" f="survey/wave-$WAVE-$(printf '%s' "$ag" | cut -c1-8).log"
+  r=$(survey_logs "$ag" "$RUN/$f" | sed 's/; /, /g')   # the cause is split on "; " by every reader: none of it may carry one
   case "$r" in "ok "*) lref="log $f (${r#ok })"; say "   survey: recent log of $app saved: $RUN/$f (${r#ok })";; *) lref="log capture failed: ${r#ERR }"; say "   !! survey: log capture of $app failed: ${r#ERR }";; esac
   for sg in $svc_ok2; do name=$(printf '%s\n' "$svcs" | awk -F'\t' -v s="$sg" '$1==s {print $2}')
-    if [ -n "$(svc_datastore "$sg")" ]; then say "   survey: $name is a DATASTORE service -- not surveyed, rolled back now"; rollback_service "$sg" "$name" "${VK[$sg]}" "$kind of $app failed: $err"; SKIP[$sg]=1; continue; fi
+    if [ -n "$(svc_datastore "$sg")" ]; then say "   survey: $name is a DATASTORE service -- not surveyed, rolled back now"; rollback_service "$sg" "$name" "${VK[$sg]}" "$kind of $app failed: $err"; SKIP[$sg]=1; imm=1; continue; fi
     SURVEY_FAIL[$sg]="${SURVEY_FAIL[$sg]:+${SURVEY_FAIL[$sg]}, }$app ($kind, $lref)"; SURVEY_CNT[$sg]=$(( ${SURVEY_CNT[$sg]:-0} + 1 ))
     if [ "${SURVEY_CNT[$sg]}" -ge "$cap" ]; then survey_rollback "$sg" "the cap of $cap failed apps is reached"; SKIP[$sg]=survey-cap
     else say "   survey: $app left as it is; $name goes on with its other apps (${SURVEY_CNT[$sg]} of max $cap failed) and rolls back after its last app"; fi
   done
+  [ -z "$imm" ]
 }
 
 apply_apps(){
@@ -1865,7 +1872,9 @@ apply_apps(){
       else
         if restart_app "$ag" "$app" "$inst"; then for sg in $svc_ok2; do ledger_add "$WAVE" "$sg" "$ag" restart ok "$R_MS" "$R_NOTE"; done; say "   restarted ($R_NOTE)"
         else for sg in $svc_ok2; do ledger_add "$WAVE" "$sg" "$ag" restart fail 0 "$R_ERR"; done; say "   !! restart failed: $R_ERR"
-          if [ -n "$SURVEY" ]; then survey_fail "$ag" "$app" restart "$R_ERR"; continue; fi   # --survey: kept as evidence, the service goes on (see survey_fail)
+          if [ -n "$SURVEY" ]; then   # --survey: kept as evidence, the service goes on (see survey_fail); a datastore service took today's path and counts
+            if survey_fail "$ag" "$app" restart "$R_ERR"; then continue; fi
+            fails=$((fails+1)); [ "$fails" -ge "$BREAKER" ] && { say "!! $fails failures in a row -- wave stopped (circuit breaker)"; survey_flush "the wave stops (circuit breaker)"; return 1; }; continue; fi
           fails=$((fails+1))
           for sg in $svc_ok2; do name=$(printf '%s\n' "$svcs" | awk -F'\t' -v s="$sg" '$1==s {print $2}'); rollback_service "$sg" "$name" "${VK[$sg]}" "restart of $app failed: $R_ERR"; SKIP[$sg]=1; done
           [ "$fails" -ge "$BREAKER" ] && { say "!! $fails failures in a row -- wave stopped (circuit breaker)"; survey_flush "the wave stops (circuit breaker)"; return 1; }; continue; fi
@@ -1884,7 +1893,9 @@ apply_apps(){
       local vnote="L1 ok"; if [ -n "$broken" ]; then vnote="L1 ok (bindings only: app was $broken RUNNING before the wave)"; elif [ -n "$st" ]; then vnote="L1 ok (state $st)"; fi
       if [ -z "$vfail" ]; then for sg in $svc_ok2; do ledger_add "$WAVE" "$sg" "$ag" verify ok $(( ($(date +%s)-t0)*1000 )) "$vnote"; done; say "   verified${broken:+ (bindings only)}"; fails=0
       else for sg in $svc_ok2; do ledger_add "$WAVE" "$sg" "$ag" verify fail $(( ($(date +%s)-t0)*1000 )) "$vfail"; done; say "   !! verify FAILED: $vfail"
-        if [ -n "$SURVEY" ]; then survey_fail "$ag" "$app" verify "$vfail"; continue; fi   # --survey: kept as evidence, the service goes on
+        if [ -n "$SURVEY" ]; then   # --survey: kept as evidence, the service goes on; a datastore service took today's path and counts
+          if survey_fail "$ag" "$app" verify "$vfail"; then continue; fi
+          fails=$((fails+1)); [ "$fails" -ge "$BREAKER" ] && { say "!! $fails failures in a row -- wave stopped (circuit breaker)"; survey_flush "the wave stops (circuit breaker)"; return 1; }; continue; fi
         fails=$((fails+1))
         for sg in $svc_ok2; do name=$(printf '%s\n' "$svcs" | awk -F'\t' -v s="$sg" '$1==s {print $2}'); rollback_service "$sg" "$name" "${VK[$sg]}" "verify of $app failed: $vfail"; SKIP[$sg]=1; done
         [ "$fails" -ge "$BREAKER" ] && { say "!! $fails failures in a row -- wave stopped (circuit breaker)"; survey_flush "the wave stops (circuit breaker)"; return 1; }; fi
