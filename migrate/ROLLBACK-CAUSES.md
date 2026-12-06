@@ -16,6 +16,7 @@ tells them apart. Nothing in this file names a client app, service or library.
 | 4 | `restart SKIPPED: app is 0/1 RUNNING before the wave -- rebind only` and `verified (bindings only)` | App was already down or crash-looping before the wave (often cause 3 from an earlier rollback, or a long-dead app) | **yes** — preflight WARN/FAIL `app …: r/n RUNNING before the wave`; `cf events` shows crashes before the wave's first ledger timestamp | Team restarts it on the Valkey later; or `cf stop` it before the wave. Not a rollback by itself | rebinds, does not restart, counts it verified (bindings only); another app of the **same service** failing rolls this one back too |
 | 5 | Bind step fails: broker answers the instance is not found / `Instance has been deleted`, service rolls back before any restart | **Hollow Valkey**: CF says `create succeeded`, BOSH has no deployment, the broker has no index line — the hourly no-deployment sweep deleted it while the create waited (Blacksmith write pool of 4, or a queued director task) | **yes** — `provision-check` → `HOLLOW` (BOSH half); preflight refuses a wave without a clean provision-check line | Purge from CF (`cf curl -X DELETE '/v3/service_instances/<g>?purge=true'`), `provision --wave N` again. Prevent: `max_connections` 16 on the broker, `provision --max-inflight 15`, no broker/director restart mid-provisioning. | provision-check + the preflight gate keep it out of apply |
 | 6 | `verify fail`: instances running, but the Valkey binding is absent or the Redis binding still present | A bind/unbind job that CF reported done but did not land (API hiccup) | no | Re-run `apply --wave N --service <guid8>`; the ledger redoes the pair | automatic rollback, resumable |
+| 7 | .NET: `System.NullReferenceException: Object reference not set to an instance of an object` at the app's **own** `Startup.ConfigureServices` (no library frame), right after start | The app reads the `VCAP_SERVICES` variable itself, parses it (Newtonsoft `JObject`/`JToken`) and indexes it by the label `redis`; on the Valkey binding that index is null and the next access throws. Cause 2 in the app's own code (int NP, 2026-12-06) | **no** by scan; **yes** from the droplet, without source: `cf download-droplet <app> --path d.tgz`, extract, then on the app's DLL `tr -d '\0' < app.dll \| grep -ao 'VCAP_SERVICES\|vcap:services[A-Za-z0-9:_.-]*'` and `tr '\0' '\n' < app.dll \| grep -a -o 'JObject\|JToken\|GetServicesList\|GetInstancesOfType'` — `VCAP_SERVICES` + Newtonsoft types + a bare `redis` literal, or a `vcap:services:redis:` path, is the label lookup | App team: select the binding by instance name or by tag `redis`, or accept both labels; redeploy; then `apply --wave N --service <guid8>`. Owner: the app's team | no detection; the droplet check above is by hand, per .NET app, before its wave |
 
 ## The three questions for a new one
 
@@ -24,8 +25,8 @@ tells them apart. Nothing in this file names a client app, service or library.
 2. **Did it die on the Valkey binding or on the Redis binding?** The crash timestamp against the
    ledger's `bind`/`restart`/`rollback` events; a crash *after* `rollback ok` is cause 3-shaped,
    not an app problem.
-3. **How does the app find its store?** Label (causes 1, 2 — breaks), instance name or tag (works).
-   `cf env <app>` shows the label; the code or the team tells the lookup.
+3. **How does the app find its store?** Label (causes 1, 2, 7 — breaks), instance name or tag (works).
+   `cf env <app>` shows the label; the droplet strings (cause 7) or the team tell the lookup.
 
 ## Operational pitfalls that are not app causes but produced rollbacks or near-misses
 
