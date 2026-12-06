@@ -4,17 +4,24 @@
 # Run dir holds waves.tsv (the plan) + ledger.jsonl (what happened) + commands.log + lock + STOP,
 #   inventory.tsv (names/guids/state per app-Redis-Valkey line, for the client's review),
 #   vault.conf (optional: SAFE_RUN=... for name-sync / name-check), name-sync-wave-N.sh (the safe commands, always),
-#   bosh.conf (BOSH_CMD=... for provision-check's BOSH half, e.g. "genesis @sbx-us b"; or export BOSH_CMD).
+#   bosh.conf (BOSH_CMD=... for provision-check's BOSH half, e.g. "genesis @sbx-us b"; or export BOSH_CMD),
+#   survey/ (apply --survey: the recent log of every app that failed on its Valkey, wave-N-<app guid8>.log).
 set -uo pipefail
 SUB="${1:-}"; shift || true
 RUN="."; WAVE=""
 WSIZE=""; MAXAPPS=""; SILENTMAX=""; ORDER=""; FREE_IPS=""; SVCRE=""; ARG=""; WAVES=""; SVCF=""; YES=""; FORCE=""; NO_ROLLING=""; FIX=""; ISOLATE=""; MAXINFLIGHT=""
-APPF=""; REASON=""; BY=""; GRACE="336h"; NO_CENSUS=""; SPACES_FILE=""; DONE_RUN=""
-while [ "${1:-}" ]; do case "$1" in --spaces) SPACES_FILE="$2"; shift 2;; --done) DONE_RUN="$2"; shift 2;; --run) RUN="$2"; shift 2;; --wave) WAVE="$2"; shift 2;; --waves) WAVES="$2"; shift 2;; --service) SVCF="$2"; shift 2;; --yes) YES=1; shift;; --force) FORCE=1; shift;; --fix) FIX=1; shift;; --no-rolling) NO_ROLLING=1; shift;; --no-bosh) NO_BOSH=1; shift;; --app) APPF="$2"; shift 2;; --reason) REASON="$2"; shift 2;; --by) BY="$2"; shift 2;; --grace) GRACE="$2"; shift 2;; --no-census) NO_CENSUS=1; shift;; --wave-size) WSIZE="$2"; shift 2;; --max-apps) MAXAPPS="$2"; shift 2;; --silent-max-apps) SILENTMAX="$2"; shift 2;; --order) ORDER="$2"; shift 2;; --isolate) ISOLATE="$2"; shift 2;; --isolate=*) ISOLATE="${1#*=}"; shift;; --max-inflight) MAXINFLIGHT="$2"; shift 2;; --max-inflight=*) MAXINFLIGHT="${1#*=}"; shift;; --free-ips) FREE_IPS="$2"; shift 2;; --services) SVCRE="$2"; shift 2;;
+APPF=""; REASON=""; BY=""; GRACE="336h"; NO_CENSUS=""; SPACES_FILE=""; DONE_RUN=""; SURVEY=""; SURVEY_MAX=""
+while [ "${1:-}" ]; do case "$1" in --spaces) SPACES_FILE="$2"; shift 2;; --done) DONE_RUN="$2"; shift 2;; --run) RUN="$2"; shift 2;; --wave) WAVE="$2"; shift 2;; --waves) WAVES="$2"; shift 2;; --service) SVCF="$2"; shift 2;; --yes) YES=1; shift;; --force) FORCE=1; shift;; --fix) FIX=1; shift;; --no-rolling) NO_ROLLING=1; shift;; --no-bosh) NO_BOSH=1; shift;; --app) APPF="$2"; shift 2;; --reason) REASON="$2"; shift 2;; --by) BY="$2"; shift 2;; --grace) GRACE="$2"; shift 2;; --no-census) NO_CENSUS=1; shift;; --wave-size) WSIZE="$2"; shift 2;; --max-apps) MAXAPPS="$2"; shift 2;; --silent-max-apps) SILENTMAX="$2"; shift 2;; --order) ORDER="$2"; shift 2;; --isolate) ISOLATE="$2"; shift 2;; --isolate=*) ISOLATE="${1#*=}"; shift;; --max-inflight) MAXINFLIGHT="$2"; shift 2;; --max-inflight=*) MAXINFLIGHT="${1#*=}"; shift;; --free-ips) FREE_IPS="$2"; shift 2;; --services) SVCRE="$2"; shift 2;; --survey) SURVEY=1; shift;; --survey-max) SURVEY_MAX="$2"; shift 2;; --survey-max=*) SURVEY_MAX="${1#*=}"; shift;;
   -*) echo "!! unknown option '$1' -- this build does not know it (a stale copy? see VERSION / git log); nothing done"; exit 1;;   # 2026-12-03: an old copy silently dropped --spaces and read the spaces file as the report
   *) [ -z "$ARG" ] || { echo "!! unexpected argument '$1' (already have '$ARG'); nothing done"; exit 1; }; ARG="$1"; shift;; esac; done
 PLAN="$RUN/waves.tsv"; LEDGER="$RUN/ledger.jsonl"
 [ -z "$SPACES_FILE$DONE_RUN" ] || [ "$SUB" = plan ] || { echo "!! --spaces / --done are plan options (got: $SUB)"; exit 1; }
+# --survey (apply only, non-production): a restart/verify failure no longer rolls the service back at once -- the app is
+# left as it is, the service's other apps are still tried, and the service rolls back after its last app (or after
+# --survey-max N failed apps, default 3). One value, validated once, here (review 2026-12-02 lesson).
+[ -z "$SURVEY$SURVEY_MAX" ] || [ "$SUB" = apply ] || { echo "!! --survey / --survey-max are apply options (got: $SUB); nothing done"; exit 1; }
+[ -z "$SURVEY_MAX" ] || [ -n "$SURVEY" ] || { echo "!! --survey-max needs --survey; nothing done"; exit 1; }
+[ -z "$SURVEY_MAX" ] || [[ "$SURVEY_MAX" =~ ^[1-9][0-9]*$ ]] || { echo "!! --survey-max: a whole number above 0 (failed apps per service before it rolls back), got '$SURVEY_MAX'; nothing done"; exit 1; }
 # one form for a wave number everywhere (review 2026-12-02: "00", "+0" and "0.0" passed a string guard and reached awk/jq as 0)
 [ -z "$WAVE" ] || [[ "$WAVE" =~ ^(0|[1-9][0-9]*)$ ]] || { echo "!! --wave: a whole number (no sign, no leading zero), got '$WAVE'"; exit 1; }
 [ -z "$WAVES" ] || [[ "$WAVES" =~ ^(0|[1-9][0-9]*)(-(0|[1-9][0-9]*))?$ ]] || { echo "!! --waves: A-B with whole numbers, got '$WAVES'"; exit 1; }
@@ -1123,7 +1130,7 @@ apply_wave(){
   ROWS=$(wave_rows "$WAVE"); [ -n "$ROWS" ] || { echo "wave $WAVE: no rows in $PLAN"; return 1; }
   svc_filter || return 1
   local nsvc napp; nsvc=$(printf '%s\n' "$ROWS" | cut -f4 | sort -u | wc -l | tr -d ' '); napp=$(printf '%s\n' "$ROWS" | cut -f9 | sort -u | wc -l | tr -d ' ')
-  echo "APPLY wave $WAVE: $nsvc service(s), $napp app(s)  run=$RUN  operator=$OP"
+  echo "APPLY wave $WAVE: $nsvc service(s), $napp app(s)  run=$RUN  operator=$OP${SURVEY:+  survey=on (a failed app is left as it is, its service's other apps are still tried; rollback after the service's last app or after ${SURVEY_MAX:-3} failed apps; logs in $RUN/survey/)}"
   # gate: preflight (unless --force), then the lock
   if [ -z "${FORCE:-}" ]; then
     local pf; pf=$(cmd_preflight 2>&1); printf '%s\n' "$pf" > "$RUN/preflight-wave-$WAVE.log"
@@ -1137,7 +1144,7 @@ apply_wave(){
     else echo "!! not a terminal and no --yes: refusing"; return 1; fi
   fi
   wave_lock "$WAVE" || return 1
-  ledger_add "$WAVE" "" "" wave-start ok 0 "$nsvc services, $napp apps"
+  ledger_add "$WAVE" "" "" wave-start ok 0 "$nsvc services, $napp apps${SURVEY:+, survey max ${SURVEY_MAX:-3}}"
   local rc=0; apply_services && apply_apps || rc=1
   write_inventory; wave_unlock; return $rc
 }
@@ -1510,7 +1517,7 @@ cmd_namecheck(){
   [ "$bad" = 0 ]
 }
 
-svc_arrays(){ unset VK SKIP JOBS PLANG SPACE CLEANED VNAME ACC; declare -gA VK SKIP JOBS PLANG SPACE CLEANED VNAME ACC; GATE_WAITS=0; GATE_SECS=0; }   # per wave (ISSUE_STOP is per RUN: cmd_provision / cmd_apply reset it)
+svc_arrays(){ unset VK SKIP JOBS PLANG SPACE CLEANED VNAME ACC SURVEY_FAIL SURVEY_CNT SURVEY_LAST; declare -gA VK SKIP JOBS PLANG SPACE CLEANED VNAME ACC SURVEY_FAIL SURVEY_CNT SURVEY_LAST; GATE_WAITS=0; GATE_SECS=0; }   # per wave (ISSUE_STOP is per RUN: cmd_provision / cmd_apply reset it)
 # svc_create_accept <sg> <name> <vname> <space>: ONE CREATE AT A TIME AS BLACKSMITH SEES IT. CF answers the POST at
 #   once and calls the broker later from a job worker; the instance's last_operation.state stays 'initial' until the
 #   broker answered 202 -- and Blacksmith writes its index line inside Provision, before that 202 (SBX 2026-10-20:
@@ -1696,10 +1703,82 @@ apply_services(){
   return 0
 }
 
+# ---- survey (apply --survey, non-production only): a restart/verify failure is kept as evidence instead of ending the
+#   service at once. The failed app is LEFT AS IT IS (crash-looping): during the apps phase the Redis carries the standby
+#   name, so a per-app restore would hand a by-name app '<name>-redis-standby' (SBX wave 6). The service's other apps are
+#   still bound, restarted and verified, each with its own verdict; the service rolls back (rollback_service, names first)
+#   once its last app of the wave has been tried, at once after --survey-max failed apps (default 3), or when the wave
+#   halts/stops (survey_flush: nothing pending may outlive the run, its names are swapped). No new ledger event: the
+#   deferred rollback is an ordinary 'rollback' line whose cause starts "survey: K of N apps failed: ..." -- never "; "
+#   inside it (every reader splits the note on "; " and reads the last segment). Datastore services are never surveyed:
+#   their siblings would write to the Valkey for longer and the rollback discards those writes. Surveyed failures do not
+#   count toward the circuit breaker (three siblings with the same library must not stop the wave); bind/unbind failures
+#   still do and still roll back at once. The failed app's recent log goes to $RUN/survey/wave-N-<guid8>.log, read from
+#   log-cache by GUID (cf logs needs a cf target); SURVEY_LOGS_CMD=<cmd> replaces that read (the harness; <cmd> <guid>).
+svc_datastore(){ printf '%s\n' "$ROWS" | awk -F'\t' -v s="$1" '$4==s && $12 ~ /(^|,)datastore(,|$)/ {f=1} END {print (f ? "datastore" : "")}'; }   # any row of the service
+svc_napps(){ printf '%s\n' "$ROWS" | awk -F'\t' -v s="$1" '$4==s && $12 !~ /(^|,)no-binding:/ && !seen[$9]++ {n++} END {print n+0}'; }   # the apps the tool restarts (team-action apps are not tried)
+survey_init(){ # SURVEY_LAST[sg] = position (1-based, the apps loop order = first appearance of the app guid) of the service's last app
+  [ -n "$SURVEY" ] || return 0; local sg pos
+  while IFS=$'\t' read -r sg pos; do SURVEY_LAST[$sg]=$pos; done < <(printf '%s\n' "$ROWS" | awk -F'\t' '{ if (!($9 in pos)) pos[$9]=++i; if (pos[$9] > last[$4]) last[$4]=pos[$9] } END { for (s in last) print s"\t"last[s] }')
+}
+survey_logs(){ # survey_logs <app guid> <out file> -> "ok N lines" | "ERR <why>" on stdout (callers use $(...): never a global)
+  local ag="$1" out="$2" tmp="$2.tmp" rc=0; mkdir -p "$(dirname "$out")" 2>/dev/null || { echo "ERR cannot create $(dirname "$out")"; return 1; }
+  if [ -n "${SURVEY_LOGS_CMD:-}" ]; then $SURVEY_LOGS_CMD "$ag" > "$tmp" 2> "$tmp.err" || rc=$?
+  else   # log-cache, by GUID: the loggregator v2 envelopes of GET /api/v1/read/<guid> (what cf logs --recent reads)
+    local root lc tok url; root=$(cfx "/" 2>/dev/null); lc=$(printf '%s' "$root" | jq -r '.links.log_cache.href // empty' 2>/dev/null)
+    [ -n "$lc" ] || { echo "ERR cf curl / has no log_cache link ($(printf '%s' "$root" | jq -r '.errors[0].detail // "no JSON"' 2>/dev/null | tr -d '\n' | head -c 100))"; rm -f "$tmp" "$tmp.err"; return 1; }
+    tok=$($TMO "$CF" oauth-token 2>/dev/null | tr -d '\r\n'); [ -n "$tok" ] || { echo "ERR cf oauth-token gave nothing"; rm -f "$tmp" "$tmp.err"; return 1; }
+    url="${lc%/}/api/v1/read/$ag?envelope_types=LOG&limit=200&descending=true"
+    curl -sS --max-time 20 -H "Authorization: $tok" "$url" > "$tmp.json" 2> "$tmp.err" || rc=$?
+    [ "$rc" = 60 ] && { rc=0; curl -sSk --max-time 20 -H "Authorization: $tok" "$url" > "$tmp.json" 2> "$tmp.err" || rc=$?; }   # the cf login of these bastions skips TLS verification too
+    if [ "$rc" = 0 ]; then
+      if jq -e '.envelopes' "$tmp.json" > /dev/null 2>&1; then   # newest first from the API; printed oldest first, payloads are base64
+        jq -r '.envelopes.batch[]? | select(.log != null) | "\(.timestamp|tonumber/1e9|floor|todate) [\(.tags.source_type // "-")/\(.instance_id // "-")] \(.log.type // "-") \(.log.payload // "")"' "$tmp.json" 2>/dev/null | sort \
+          | while IFS=' ' read -r ts src typ pl; do printf '%s %s %s %s\n' "$ts" "$src" "$typ" "$(printf '%s' "$pl" | base64 --decode 2>/dev/null | tr -d '\r')"; done > "$tmp" 2> "$tmp.err" || rc=$?
+      else rc=1; printf 'log-cache answered: %s\n' "$(head -c 160 "$tmp.json" | tr -d '\n')" > "$tmp.err"; fi
+    fi
+    rm -f "$tmp.json"
+  fi
+  if [ "$rc" != 0 ]; then echo "ERR $(tr -d '\n' < "$tmp.err" 2>/dev/null | sed 's/; /, /g' | tail -c 160)"; rm -f "$tmp" "$tmp.err"; return 1; fi
+  local n; n=$(wc -l < "$tmp" | tr -d ' '); mv "$tmp" "$out"; rm -f "$tmp.err"; echo "ok $n lines"
+}
+survey_rollback(){ # survey_rollback <sg> [why]: the deferred rollback of a surveyed service, then SKIP it (its later apps are left on the redis)
+  local sg="$1" name k n; name=$(printf '%s\n' "$ROWS" | awk -F'\t' -v s="$sg" '$4==s {print $3; exit}')
+  k="${SURVEY_CNT[$sg]:-0}"; n=$(svc_napps "$sg")
+  say "!! SURVEY $name ($(printf '%s' "$sg" | cut -c1-8)): $k of $n apps failed -- ${2:-its last app of the wave has been tried}; rolling it back now"
+  rollback_service "$sg" "$name" "${VK[$sg]:-}" "survey: $k of $n apps failed: ${SURVEY_FAIL[$sg]:-}"
+  [ -n "${SKIP[$sg]:-}" ] || SKIP[$sg]=1; unset "SURVEY_FAIL[$sg]"
+}
+survey_pending(){ # survey_pending <sg> -> 0 when the service still awaits its survey rollback; a service rolled back meanwhile by a bind/unbind failure is forgotten (its surveyed lines stay in the ledger)
+  [ -n "${SURVEY_FAIL[$1]:-}" ] || return 1
+  [ -z "${SKIP[$1]:-}" ] || { say "   survey: $(printf '%s\n' "$ROWS" | awk -F'\t' -v s="$1" '$4==s {print $3; exit}') was rolled back by a bind/unbind failure -- its surveyed apps: ${SURVEY_FAIL[$1]}"; unset "SURVEY_FAIL[$1]"; return 1; }
+}
+survey_settle(){ # survey_settle <loop index>: roll back every pending surveyed service whose last app came before this iteration
+  [ -n "$SURVEY" ] || return 0; local sg
+  for sg in "${!SURVEY_FAIL[@]}"; do survey_pending "$sg" || continue; [ "${SURVEY_LAST[$sg]:-0}" -lt "$1" ] && survey_rollback "$sg"; done; return 0
+}
+survey_flush(){ # survey_flush [why]: the wave ends, halts or stops -- nothing pending may outlive it
+  [ -n "$SURVEY" ] || return 0; local sg
+  for sg in "${!SURVEY_FAIL[@]}"; do survey_pending "$sg" || continue; survey_rollback "$sg" "${1:-the wave ends}"; done; return 0
+}
+survey_fail(){ # survey_fail <app guid> <app> <restart|verify> <error>: the survey's answer to a failed app (reads svc_ok2 and svcs of apply_apps)
+  local ag="$1" app="$2" kind="$3" err="$4" sg name lref r cap="${SURVEY_MAX:-3}" f="survey/wave-$WAVE-$(printf '%s' "$ag" | cut -c1-8).log"
+  r=$(survey_logs "$ag" "$RUN/$f")
+  case "$r" in "ok "*) lref="log $f (${r#ok })"; say "   survey: recent log of $app saved: $RUN/$f (${r#ok })";; *) lref="log capture failed: ${r#ERR }"; say "   !! survey: log capture of $app failed: ${r#ERR }";; esac
+  for sg in $svc_ok2; do name=$(printf '%s\n' "$svcs" | awk -F'\t' -v s="$sg" '$1==s {print $2}')
+    if [ -n "$(svc_datastore "$sg")" ]; then say "   survey: $name is a DATASTORE service -- not surveyed, rolled back now"; rollback_service "$sg" "$name" "${VK[$sg]}" "$kind of $app failed: $err"; SKIP[$sg]=1; continue; fi
+    SURVEY_FAIL[$sg]="${SURVEY_FAIL[$sg]:+${SURVEY_FAIL[$sg]}, }$app ($kind, $lref)"; SURVEY_CNT[$sg]=$(( ${SURVEY_CNT[$sg]:-0} + 1 ))
+    if [ "${SURVEY_CNT[$sg]}" -ge "$cap" ]; then survey_rollback "$sg" "the cap of $cap failed apps is reached"; SKIP[$sg]=survey-cap
+    else say "   survey: $app left as it is; $name goes on with its other apps (${SURVEY_CNT[$sg]} of max $cap failed) and rolls back after its last app"; fi
+  done
+}
+
 apply_apps(){
-  local ag app aflags st inst t0 fails=0 sg name vk bg last did
+  local ag app aflags st inst t0 fails=0 sg name vk bg last did survey_i=0
+  survey_init
   while IFS=$'\t' read -r ag app aflags; do
-    halt_check || return 1
+    halt_check || { survey_flush "the wave halts"; return 1; }
+    [ -z "$SURVEY" ] || { survey_i=$((survey_i+1)); survey_settle "$survey_i"; }
     local svcs; svcs=$(printf '%s\n' "$ROWS" | awk -F'\t' -v a="$ag" '$9==a {print $4"\t"$3}')
     case ",$aflags," in *,no-binding:*)
       while IFS=$'\t' read -r sg name; do [ -n "$(ledger_done "$sg" "$ag" team-action)" ] || ledger_add "$WAVE" "$sg" "$ag" team-action ok 0 "no binding (${aflags##*no-binding:}): team updates env/UPS/config to the valkey"; done <<< "$svcs"
@@ -1746,7 +1825,7 @@ apply_apps(){
     # bind every wave service's valkey. A binding in progress (a bind of a killed run) is waited for, never adopted; the
     # record of a bind that FAILED is deleted first (CF refuses a second binding for the pair while it exists)
     while IFS=$'\t' read -r sg name; do
-      [ -n "${SKIP[$sg]:-}" ] && { say "   $name: service skipped earlier -- app left on redis for it"; continue; }
+      [ -n "${SKIP[$sg]:-}" ] && { if [ "${SKIP[$sg]}" = survey-cap ]; then say "   $name: survey cap reached -- app left on redis for it"; else say "   $name: service skipped earlier -- app left on redis for it"; fi; continue; }
       vk="${VK[$sg]:-}"; [ -n "$vk" ] || { say "   $name: no valkey guid -- skipped"; continue; }
       if [ -n "$(ledger_done "$sg" "$ag" bind-valkey)" ]; then svc_ok="$svc_ok $sg"; continue; fi
       t0=$(date +%s); local br corpse=""; br=$(binding_ready "$ag" "$vk")
@@ -1754,7 +1833,7 @@ apply_apps(){
         ERR*) ledger_add "$WAVE" "$sg" "$ag" bind-valkey fail 0 "${br#ERR }"; say "   !! bind to valkey $name: ${br#ERR }"; fails=$((fails+1)); rollback_service "$sg" "$name" "$vk" "bind-valkey of $app: ${br#ERR }"; SKIP[$sg]=1; continue;;
         WAIT*)   # a slow bind of an earlier run: not the service's fault -- THIS APP is left as it is (redis binding kept, nothing restarted), the service and its other apps go on
           ledger_add "$WAVE" "$sg" "$ag" bind-valkey fail 0 "${br#WAIT } -- app left as it is"; say "   !! $app: ${br#WAIT } -- app left as it is, the wave goes on"; fails=$((fails+1))
-          [ "$fails" -ge "$BREAKER" ] && { say "!! $fails failures in a row -- wave stopped (circuit breaker)"; return 1; }; continue 2;;
+          [ "$fails" -ge "$BREAKER" ] && { say "!! $fails failures in a row -- wave stopped (circuit breaker)"; survey_flush "the wave stops (circuit breaker)"; return 1; }; continue 2;;
         "ok "*) ledger_add "$WAVE" "$sg" "$ag" bind-valkey ok 0 "binding already present (${br#ok })"; svc_ok="$svc_ok $sg"; continue;;
         "corpse "*) corpse="${br#corpse }"
           if cfreq DELETE "/v3/service_credential_bindings/$corpse" && { [ -z "$R_JOB" ] || job_wait "$R_JOB" "$BIND_TIMEOUT"; }; then say "   failed binding ${corpse:0:8} (an earlier bind) deleted first"
@@ -1764,7 +1843,7 @@ apply_apps(){
         ledger_add "$WAVE" "$sg" "$ag" bind-valkey ok $(( ($(date +%s)-t0)*1000 )) "${corpse:+failed binding $corpse deleted first}"; say "   bound -> valkey $name"; svc_ok="$svc_ok $sg"
       else ledger_add "$WAVE" "$sg" "$ag" bind-valkey fail $(( ($(date +%s)-t0)*1000 )) "$R_ERR"; say "   !! bind to valkey $name failed: $R_ERR"; fails=$((fails+1)); rollback_service "$sg" "$name" "$vk" "bind-valkey of $app failed: $R_ERR"; SKIP[$sg]=1; fi
     done <<< "$svcs"
-    [ -n "$svc_ok" ] || { [ "$fails" -ge "$BREAKER" ] && { say "!! $fails failures in a row -- wave stopped (circuit breaker)"; return 1; }; continue; }
+    [ -n "$svc_ok" ] || { [ "$fails" -ge "$BREAKER" ] && { say "!! $fails failures in a row -- wave stopped (circuit breaker)"; survey_flush "the wave stops (circuit breaker)"; return 1; }; continue; }
     # unbind every standby
     local svc_ok2=""
     for sg in $svc_ok; do name=$(printf '%s\n' "$svcs" | awk -F'\t' -v s="$sg" '$1==s {print $2}'); vk="${VK[$sg]}"
@@ -1776,8 +1855,8 @@ apply_apps(){
         ledger_add "$WAVE" "$sg" "$ag" unbind-redis ok $(( ($(date +%s)-t0)*1000 )) ""; say "   unbound <- standby $name"; svc_ok2="$svc_ok2 $sg"
       else ledger_add "$WAVE" "$sg" "$ag" unbind-redis fail $(( ($(date +%s)-t0)*1000 )) "$R_ERR"; say "   !! unbind from standby $name failed: $R_ERR"; fails=$((fails+1)); rollback_service "$sg" "$name" "$vk" "unbind-redis of $app failed: $R_ERR"; SKIP[$sg]=1; fi
     done
-    [ -n "$svc_ok2" ] || { [ "$fails" -ge "$BREAKER" ] && { say "!! $fails failures in a row -- wave stopped (circuit breaker)"; return 1; }; continue; }
-    halt_check || return 1
+    [ -n "$svc_ok2" ] || { [ "$fails" -ge "$BREAKER" ] && { say "!! $fails failures in a row -- wave stopped (circuit breaker)"; survey_flush "the wave stops (circuit breaker)"; return 1; }; continue; }
+    halt_check || { survey_flush "the wave halts"; return 1; }
     # ONE restart (recorded under every service of the app in this wave)
     local need=""; for sg in $svc_ok2; do [ -n "$(ledger_done "$sg" "$ag" restart)" ] || need=1; done   # any wave service of the app still without its restart (a neighbour rolled back since)
     if [ -n "$need" ]; then
@@ -1785,9 +1864,11 @@ apply_apps(){
       elif [ -n "$broken" ]; then for sg in $svc_ok2; do ledger_add "$WAVE" "$sg" "$ag" restart ok 0 "skipped: app was $broken RUNNING before the wave (rebind only; the team restarts it)"; done; say "   restart skipped (app was $broken RUNNING before the wave -- the team restarts it; on the valkey from then)"
       else
         if restart_app "$ag" "$app" "$inst"; then for sg in $svc_ok2; do ledger_add "$WAVE" "$sg" "$ag" restart ok "$R_MS" "$R_NOTE"; done; say "   restarted ($R_NOTE)"
-        else for sg in $svc_ok2; do ledger_add "$WAVE" "$sg" "$ag" restart fail 0 "$R_ERR"; done; say "   !! restart failed: $R_ERR"; fails=$((fails+1))
+        else for sg in $svc_ok2; do ledger_add "$WAVE" "$sg" "$ag" restart fail 0 "$R_ERR"; done; say "   !! restart failed: $R_ERR"
+          if [ -n "$SURVEY" ]; then survey_fail "$ag" "$app" restart "$R_ERR"; continue; fi   # --survey: kept as evidence, the service goes on (see survey_fail)
+          fails=$((fails+1))
           for sg in $svc_ok2; do name=$(printf '%s\n' "$svcs" | awk -F'\t' -v s="$sg" '$1==s {print $2}'); rollback_service "$sg" "$name" "${VK[$sg]}" "restart of $app failed: $R_ERR"; SKIP[$sg]=1; done
-          [ "$fails" -ge "$BREAKER" ] && { say "!! $fails failures in a row -- wave stopped (circuit breaker)"; return 1; }; continue; fi
+          [ "$fails" -ge "$BREAKER" ] && { say "!! $fails failures in a row -- wave stopped (circuit breaker)"; survey_flush "the wave stops (circuit breaker)"; return 1; }; continue; fi
       fi
     fi
     # verify L1 (+ optional hook)
@@ -1802,11 +1883,14 @@ apply_apps(){
       if [ -z "$vfail" ] && [ -s "$RUN/verify-hook.sh" ]; then bash "$RUN/verify-hook.sh" "$ag" "$app" >> "$RUN/verify-$WAVE.log" 2>&1 || vfail="verify-hook exit $?"; fi
       local vnote="L1 ok"; if [ -n "$broken" ]; then vnote="L1 ok (bindings only: app was $broken RUNNING before the wave)"; elif [ -n "$st" ]; then vnote="L1 ok (state $st)"; fi
       if [ -z "$vfail" ]; then for sg in $svc_ok2; do ledger_add "$WAVE" "$sg" "$ag" verify ok $(( ($(date +%s)-t0)*1000 )) "$vnote"; done; say "   verified${broken:+ (bindings only)}"; fails=0
-      else for sg in $svc_ok2; do ledger_add "$WAVE" "$sg" "$ag" verify fail $(( ($(date +%s)-t0)*1000 )) "$vfail"; done; say "   !! verify FAILED: $vfail"; fails=$((fails+1))
+      else for sg in $svc_ok2; do ledger_add "$WAVE" "$sg" "$ag" verify fail $(( ($(date +%s)-t0)*1000 )) "$vfail"; done; say "   !! verify FAILED: $vfail"
+        if [ -n "$SURVEY" ]; then survey_fail "$ag" "$app" verify "$vfail"; continue; fi   # --survey: kept as evidence, the service goes on
+        fails=$((fails+1))
         for sg in $svc_ok2; do name=$(printf '%s\n' "$svcs" | awk -F'\t' -v s="$sg" '$1==s {print $2}'); rollback_service "$sg" "$name" "${VK[$sg]}" "verify of $app failed: $vfail"; SKIP[$sg]=1; done
-        [ "$fails" -ge "$BREAKER" ] && { say "!! $fails failures in a row -- wave stopped (circuit breaker)"; return 1; }; fi
+        [ "$fails" -ge "$BREAKER" ] && { say "!! $fails failures in a row -- wave stopped (circuit breaker)"; survey_flush "the wave stops (circuit breaker)"; return 1; }; fi
     fi
   done < <(printf '%s\n' "$ROWS" | awk -F'\t' '!seen[$9]++ {print $9"\t"$8"\t"$12}')
+  survey_flush   # --survey: the services whose last app was the loop's last app
   local nskip=0; for sg in "${!SKIP[@]}"; do nskip=$((nskip+1)); done
   ledger_add "$WAVE" "" "" wave-end ok 0 "$nskip service(s) skipped/rolled back; the rest on standby until confirm + grace"
   say "wave $WAVE done ($nskip service(s) need attention) -- status --wave $WAVE"
@@ -1815,7 +1899,7 @@ apply_apps(){
 
 cmd_apply(){
   local list; list=$(wave_list)
-  [ -n "$list" ] || { echo "usage: migrate.sh apply --wave N | --waves A-B [--service X] [--yes] [--force] [--run dir]"; exit 1; }
+  [ -n "$list" ] || { echo "usage: migrate.sh apply --wave N | --waves A-B [--service X] [--yes] [--force] [--survey [--survey-max N]] [--run dir]"; exit 1; }
   wave0_guard "$list"
   [ -s "$PLAN" ] || { echo "no $PLAN"; exit 1; }
   [ -z "${MAXINFLIGHT:-}" ] || [[ "$MAXINFLIGHT" =~ ^[1-9][0-9]*$ ]] || { echo "!! --max-inflight: a whole number above 0 (the director's free workers), got '$MAXINFLIGHT' -- nothing done"; exit 1; }
@@ -1935,6 +2019,6 @@ case "$SUB" in
   rollback)  cmd_rollback ;;
   confirm)   cmd_confirm ;;
   retire)    cmd_retire ;;
-  *) echo "usage: migrate.sh plan <report.csv> [--services ERE] [--spaces FILE] [--done OLD-RUN] | name-check [--fix] [--wave N|--waves A-B] | provision --wave N|--waves A-B [--yes] | provision-status [--wave N] | provision-check [--waves A-B] [--no-bosh] | preflight --wave N [--free-ips N] | dry-run --wave N | apply --wave N|--waves A-B [--yes] | status [--wave N] | name-sync --wave N|--waves A-B"
+  *) echo "usage: migrate.sh plan <report.csv> [--services ERE] [--spaces FILE] [--done OLD-RUN] | name-check [--fix] [--wave N|--waves A-B] | provision --wave N|--waves A-B [--yes] | provision-status [--wave N] | provision-check [--waves A-B] [--no-bosh] | preflight --wave N [--free-ips N] | dry-run --wave N | apply --wave N|--waves A-B [--yes] [--survey [--survey-max N]] | status [--wave N] | name-sync --wave N|--waves A-B"
      echo "       rollback --wave N --service Y [--app X] [--reason ..] | confirm --wave N --service Y --by <team> [--grace 336h] | retire --wave N --service Y [--no-census] [--force]   (all: --run <dir>)"; exit 1 ;;
 esac

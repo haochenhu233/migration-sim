@@ -370,6 +370,33 @@ is therefore needed on the day of the window too.
 Re-running `apply --wave N` after anything (stop, rollback, fix) is the normal way to continue:
 done steps are skipped, undone ones redone, one app at a time.
 
+### Survey mode — `apply --survey` (non-production environments only)
+
+A rollback at the first failed app tells nothing about the service's other apps: nine siblings
+that never tried. When the goal of a pass is to find **every** app that cannot start on the Valkey
+(dev, before the teams are asked), add `--survey`:
+
+```bash
+time bash migrate.sh apply --wave N --survey --run runs/<env>                 # cap: 3 failed apps per service
+time bash migrate.sh apply --wave N --survey --survey-max 5 --run runs/<env>
+```
+
+What changes, and only this: a **restart or verify failure** no longer rolls the service back at
+once. The failed app is left as it is (crash-looping, bound to the Valkey), its recent log is saved
+to `runs/<env>/survey/wave-N-<app guid8>.log`, and the service's other apps are still bound,
+restarted and verified, each with its own verdict. The service rolls back, names first, exactly as
+today, as soon as its last app of the wave has been tried, or at once after `--survey-max` failed
+apps (default 3; three logs show the pattern, and if the Valkey itself is the problem the cap
+limits the loss), or when the wave halts or stops. The rollback's cause lists every failed app
+with its log file, and `status --wave N` shows it in the `attention:` block. Bind and unbind
+failures still roll back at once; datastore services are never surveyed (their siblings would
+write to the Valkey for longer and the rollback discards it); surveyed failures do not count
+toward the three-in-a-row stop.
+
+The price: a failed app stays down until its service rolls back, a few minutes per sibling
+(a sibling that also fails costs the full restart wait). Not for production. The survey logs stay
+in the run directory; nothing in them is pasted out of the environment.
+
 ### What the dashboard phases mean
 
 | phase | meaning | do |

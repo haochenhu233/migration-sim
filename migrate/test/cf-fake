@@ -7,7 +7,7 @@
 #                                in '$' matches the path exactly (e.g. .../processes/web$ leaves .../web/stats alone)
 # Failure injection (env):
 #   CFFAKE_FAIL_CREATE=<svc name>      the valkey create job FAILS
-#   CFFAKE_CRASH=<app guid>            after a restart that app reports CRASHED instances
+#   CFFAKE_CRASH=<app guid[,..]>       after a restart those apps report CRASHED instances
 #   CFFAKE_STATS_FAIL=<app guid>       that app's /processes/web/stats answers an error document (404)
 #   CFFAKE_STOPPED=<app guid[,..]>     those apps are STOPPED
 #   CFFAKE_BROKEN=<app guid>:<r>[,..]  only r of that app's instances are RUNNING (the rest CRASHED), before and after any
@@ -235,7 +235,7 @@ elif p.startswith('/v3/apps/'):
     elif p.endswith('/processes/web/stats'):
         if os.environ.get('CFFAKE_STATS_FAIL')==g: err(404,'CF-ResourceNotFound','fake: stats unavailable')
         else:
-            n=INST.get(g,1); crashed = os.environ.get('CFFAKE_CRASH')==g and st['restarts'].get(g,0)>0
+            n=INST.get(g,1); crashed = g in os.environ.get('CFFAKE_CRASH','').split(',') and st['restarts'].get(g,0)>0
             if g in NAMED and g in st.get('env',{}) and NAMED[g] not in st['env'][g]: crashed=True   # "no credentials found (SIM_SERVICE_NAME=...)"
             def inst_state(i):
                 if a['state']!='STARTED': return 'DOWN'

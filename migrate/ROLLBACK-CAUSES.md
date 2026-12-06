@@ -6,7 +6,10 @@ the tool does on its own. Add a row the day a new one appears; do not retell one
 
 Symptoms the tool prints are the same for most of them — `restart failed: instances 0/1 after 300s`
 → `ROLLBACK service …` — so the app's own log (`cf logs <app> --recent`, or the syslog drain) is what
-tells them apart. Nothing in this file names a client app, service or library.
+tells them apart. A wave run with `apply --survey` (non-production) saves each failed app's recent
+log as `runs/<env>/survey/wave-N-<app guid8>.log` and tries the service's other apps before the
+rollback, so one pass yields every signature of the service. Nothing in this file names a client
+app, service or library.
 
 | # | Signature in the app log | Cause | Seen before the wave? | Fix / owner | Tool |
 |---|---|---|---|---|---|

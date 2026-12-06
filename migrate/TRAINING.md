@@ -245,8 +245,15 @@ the current step and exits. Never kill the terminal — a kill between a CF call
 line is the one thing the tool cannot record. Re-running `apply --wave N` after anything is the
 normal way to continue: done steps are skipped.
 
-**A rollback happened.** Read the app's log (`cf logs <app> --recent`) against
-`ROLLBACK-CAUSES.md` before touching anything — six known causes, each with its signature and
+**Dev only: find every failing app in one pass.** A rollback at the first failed app says nothing
+about the service's other apps. `apply --wave N --survey` leaves a failed app as it is, saves its
+recent log under `runs/<env>/survey/`, still tries the service's other apps, and rolls the service
+back after its last app (or after 3 failed apps, `--survey-max N` to change). Same rollback, same
+`status`; the cause names every failed app and its log file. Not for production: a failed app
+stays down until its service rolls back. RUNBOOK §7 has the details.
+
+**A rollback happened.** Read the app's log (`cf logs <app> --recent`, or the survey file) against
+`ROLLBACK-CAUSES.md` before touching anything — the known causes, each with its signature and
 fix. By hand, when a team asks for it:
 
 ```bash
